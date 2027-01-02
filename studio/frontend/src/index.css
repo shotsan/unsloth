@@ -6619,7 +6619,8 @@ body[data-edit-bar-open] [data-overlay-rail] {
 	}
 }
 
-/* Universal syntax: WebKit double-applies webview zoom to registered <length> properties. */
+/* Set on a leaf spacer: an inherited value on the scroller restyled the whole thread.
+   Syntax "*": WebKit applies webview zoom twice to a registered <length>. */
 @property --aui-scroll-stabilizer {
 	syntax: "*";
 	inherits: false;
