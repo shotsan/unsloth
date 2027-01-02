@@ -301,6 +301,32 @@ def _a_worker_run_in_a_test_keeps_its_backend_choice_there():
 
 
 @pytest.fixture(autouse = True)
+def _no_hub_pause_left_by_an_earlier_test(monkeypatch):
+    """With one a load takes the file on the disk without asking."""
+    module = sys.modules.get("core.inference.hub_pause")
+    if module is not None:
+        older = set(threading.enumerate()) - {threading.current_thread()}
+        note_failure = module.note_failure
+        note_answer = module.note_answer
+
+        def _note_failure(*args, **kwargs):
+            if threading.current_thread() not in older:
+                return note_failure(*args, **kwargs)
+
+        def _note_answer(*args, **kwargs):
+            if threading.current_thread() not in older:
+                return note_answer(*args, **kwargs)
+
+        monkeypatch.setattr(module, "note_failure", _note_failure)
+        monkeypatch.setattr(module, "note_answer", _note_answer)
+        module.reset()
+    yield
+    module = sys.modules.get("core.inference.hub_pause")
+    if module is not None:
+        module.reset()
+
+
+@pytest.fixture(autouse = True)
 def _no_real_windows_commit_reading(monkeypatch):
     module = sys.modules.get("core.inference.llama_cpp")
     if module is not None and hasattr(module, "_windows_host_commit_headroom_mib"):
@@ -731,6 +757,37 @@ def _uninstall_sdpa_align_wrapper():
     align = sys.modules.get("core.training.diffusion_sdpa_align")
     if align is not None and align.installed():
         align.uninstall_sdpa_align_without_guard()
+
+
+_DEVICE_MODULE = "core.inference.diffusion_device"
+_modules_seen: dict[str, object] = {}
+
+
+def _give_back_the_real_device_reader():
+    """Modules first imported mid-test would keep that test's replacement reader for good."""
+    real = getattr(sys.modules.get(_DEVICE_MODULE), "resolve_diffusion_device_target", None)
+    if getattr(real, "__module__", None) != _DEVICE_MODULE or hasattr(real, "__wrapped__"):
+        return
+    for name in list(_modules_seen):
+        if sys.modules.get(name) is not _modules_seen[name]:
+            del _modules_seen[name]
+    for name, module in list(sys.modules.items()):
+        if not name.startswith(("core.", "routes.", "utils.")) or name in _modules_seen:
+            continue
+        held = getattr(module, "__dict__", None)
+        if held is None:
+            continue
+        if held.get("resolve_diffusion_device_target", real) is not real:
+            held["resolve_diffusion_device_target"] = real
+        _modules_seen[name] = module
+
+
+@pytest.hookimpl(wrapper = True, tryfirst = True)
+def pytest_runtest_teardown(item, nextitem):
+    try:
+        return (yield)
+    finally:
+        _give_back_the_real_device_reader()
 
 
 @pytest.fixture(autouse = True)
@@ -1601,6 +1658,10 @@ def _outbound_network_guard():
                 return None
 
         patch.setattr(hf_http, "time", _NoBackoffClock())
+
+    from core.inference import hub_reachability
+
+    patch.setattr(hub_reachability, "PAUSES_SECONDS", ())
 
     # NO_PROXY keeps Hub traffic off the proxy.
     if any(os.environ.get(name) for name in _PROXY_ENV_VARS):

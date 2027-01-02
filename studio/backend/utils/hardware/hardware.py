@@ -25,7 +25,8 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Collection, Dict, Optional
 
 from . import gpu_sensors
-from .torch_facts import torch_agrees_in_a_helper, torch_facts, unloaded_torch
+from .attention_facts import attention_from_a_helper
+from .torch_facts import helper_said_nccl, torch_agrees_in_a_helper, torch_facts, unloaded_torch
 
 logger = get_logger(__name__)
 
@@ -1919,6 +1920,12 @@ def _torch_confirms_in_a_helper() -> bool:
                 return False
             _HELPER_CONFIRMED_GENERATION = generation
         return True
+
+
+def nccl_without_torch() -> Optional[bool]:
+    if unloaded_torch() is None or not _torch_confirms_in_a_helper():
+        return None
+    return helper_said_nccl()
 
 
 def confirm_torch(load: bool = False) -> None:
@@ -6217,7 +6224,9 @@ def _add_torch_card_sensors(devices: list[Dict[str, Any]], names: list[str]) -> 
             if platform.system() == "Windows":
                 gpu_sensors.fill_by_name(devices, names)
             elif len(devices) == 1:
-                devices[0].update(gpu_sensors.linux_card(_lone_intel_xpu_pci_id()))
+                pci_id = _lone_intel_xpu_pci_id()
+                devices[0].update(gpu_sensors.linux_card(pci_id))
+                gpu_sensors.fill_intel_memory(devices[0], pci_id)
         elif IS_ROCM and devices and devices[0].get("index_kind") == "physical":
             pci_by_index = _rocm_linux_pci_by_index(devices, allow_numeric_mask = True)
             for dev in devices:
@@ -7548,6 +7557,12 @@ def _stored_checkpoint_bytes(model_name: str, hf_token: Optional[str] = None) ->
     return None
 
 
+def _config_namespace(value):
+    if isinstance(value, dict):
+        return types.SimpleNamespace(**{k: _config_namespace(v) for k, v in value.items()})
+    return value
+
+
 def _load_config_for_gpu_estimate(model_name: str, hf_token: Optional[str] = None):
     # Read raw config.json so auto_map Python never runs.
     try:
@@ -7557,12 +7572,7 @@ def _load_config_for_gpu_estimate(model_name: str, hf_token: Optional[str] = Non
         if cfg is None:
             return None
 
-        def _to_ns(d):
-            if isinstance(d, dict):
-                return types.SimpleNamespace(**{k: _to_ns(v) for k, v in d.items()})
-            return d
-
-        return _to_ns(cfg)
+        return _config_namespace(cfg)
     except Exception as e:
         tier = "default"
         needed = None
@@ -7607,7 +7617,25 @@ def _attention_impl_without_core(config, model_class, registered: bool) -> Optio
     return None
 
 
+def _model_class_for_gpu_estimate(config_class):
+    from transformers import AutoModel, AutoModelForCausalLM
+    for auto_model in (AutoModelForCausalLM, AutoModel):
+        mapping = getattr(auto_model, "_model_mapping", None)
+        if mapping is None:
+            continue
+        try:
+            if config_class in mapping:
+                return mapping[config_class]
+        except Exception:
+            continue
+    return None
+
+
 def _determine_attention_impl_for_gpu_estimate(config) -> str:
+    answer = attention_from_a_helper(config)
+    if answer is not None:
+        return answer
+
     # On Windows ROCm torch._C._distributed_c10d will not import, so stub it first.
     if sys.platform == "win32" and IS_ROCM:
 
@@ -7653,23 +7681,11 @@ def _determine_attention_impl_for_gpu_estimate(config) -> str:
     except ImportError:
         pass
 
-    from transformers import AutoModel, AutoModelForCausalLM
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     model_type = getattr(config, "model_type", None)
     config_class = CONFIG_MAPPING[model_type] if model_type in CONFIG_MAPPING else config.__class__
-
-    model_class = None
-    for auto_model in (AutoModelForCausalLM, AutoModel):
-        mapping = getattr(auto_model, "_model_mapping", None)
-        if mapping is None:
-            continue
-        try:
-            if config_class in mapping:
-                model_class = mapping[config_class]
-                break
-        except Exception:
-            continue
+    model_class = _model_class_for_gpu_estimate(config_class)
 
     # Importing Core is heavy and sets env vars; Windows ROCm always imports it, as a failed import means eager.
     if "unsloth.models._utils" not in sys.modules and not (sys.platform == "win32" and IS_ROCM):

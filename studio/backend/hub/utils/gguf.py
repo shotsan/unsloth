@@ -156,10 +156,36 @@ def is_h3_bundle_repo(repo_id: str) -> bool:
     return repo_id.strip().lower() in _H3_BUNDLE_REPOS
 
 
+def is_ideogram4_unconditional_gguf(
+    repo_or_dir: str,
+    filename: str,
+    *,
+    local_path: Optional[Path] = None,
+) -> bool:
+    if not is_gguf_filename(filename):
+        return False
+    from core.inference.diffusion_ideogram4 import is_unconditional_file
+
+    if not is_unconditional_file(filename):
+        return False
+    if local_path is not None and _is_existing_file(local_path):
+        try:
+            from core.inference.diffusion_content import inspect_checkpoint
+            family = inspect_checkpoint(str(local_path)).family
+            if family is not None:
+                return family == "ideogram-4"
+        except Exception:  # noqa: BLE001
+            pass
+    from core.inference.diffusion_families import detect_family_for_pick
+
+    fam = detect_family_for_pick(repo_or_dir, filename)
+    return fam is not None and fam.name == "ideogram-4"
+
+
 def _is_selectable_repo_gguf(repo_id: str, filename: str) -> bool:
     if is_h3_bundle_repo(repo_id):
         return _gguf_names.is_h3_gguf(filename)
-    return True
+    return not is_ideogram4_unconditional_gguf(repo_id, filename)
 
 
 _BIG_ENDIAN_GGUF_FILENAME_RE = re.compile(r"(^|[-_])be(?:[._-]|$)", re.IGNORECASE)
@@ -223,6 +249,14 @@ def iter_gguf_files(directory: Path, recursive: bool = False):
             continue
 
 
+def _checkpoint_quant(name: str) -> tuple[str, ...]:
+    folders = name.replace("\\", "/").split("/")[:-1]
+    return (
+        extract_quant_label(name).upper(),
+        *(folder for folder in folders if not _is_quant_directory(folder)),
+    )
+
+
 def pick_best_gguf(filenames: list[str]) -> Optional[str]:
     gguf_files = [
         name
@@ -232,10 +266,20 @@ def pick_best_gguf(filenames: list[str]) -> Optional[str]:
         and not is_mmproj_filename(name)
         and not is_mtp_drafter_path(name)
         and not is_imatrix_filename(name)
+        and not is_ideogram4_unconditional_gguf("", name)
         and not is_big_endian_gguf_path(name, extract_quant_label(name))
     ]
     if not gguf_files:
         return None
+    # A plain build wins over the tagged one of its checkpoint ("Q4_K_M-Paired/").
+    tagged = {name for name in gguf_files if _gguf_names.in_tagged_quant_folder(name)}
+    if tagged:
+        plain = {_checkpoint_quant(name) for name in gguf_files if name not in tagged}
+        gguf_files = [
+            name
+            for name in gguf_files
+            if name not in tagged or _checkpoint_quant(name) not in plain
+        ]
     by_quant: dict[str, str] = {}
     for name in gguf_files:
         by_quant.setdefault(extract_quant_label(name).upper(), name)
@@ -335,7 +379,12 @@ def default_gguf_scope(
         scoped = [item for item in rows if str(key_of(item) or "").casefold().startswith(prefix)]
         if scoped:
             return scoped
-    root = [item for item in rows if "/" not in str(key_of(item) or "")]
+
+    def _is_root(item) -> bool:
+        value = str(key_of(item) or "").replace("\\", "/")
+        return "/" not in value or (not is_gguf_filename(value) and is_tagged_root_build(value))
+
+    root = [item for item in rows if _is_root(item)]
     if not root:
         return rows
     root_keys = {str(key_of(item) or "").casefold() for item in root}
@@ -351,11 +400,7 @@ def default_gguf_scope(
             and bare_quant_alias(value).casefold() in root_keys
         )
 
-    return [
-        item
-        for item in rows
-        if "/" not in str(key_of(item) or "").replace("\\", "/") or _same_quant_directory(item)
-    ]
+    return [item for item in rows if _is_root(item) or _same_quant_directory(item)]
 
 
 def _gguf_stem(filename: str) -> str:
@@ -409,7 +454,7 @@ def extract_quant_token(filename: str) -> Optional[str]:
 
 
 # The key keeps bpw (else 404); use match, not search, so only an adjacent modifier counts.
-_GGUF_BPW_SUFFIX_RE = re.compile(r"-[0-9]+(?:\.[0-9]+)?bpw", re.IGNORECASE)
+_GGUF_BPW_SUFFIX_RE = _gguf_names.BPW_SUFFIX_RE
 
 # Trailing bpw, only for basenames under a quant directory (Q6_K/model-3.5bpw.gguf).
 _GGUF_BPW_TRAILING_RE = re.compile(r"-[0-9]+(?:\.[0-9]+)?bpw(?=\.[A-Za-z0-9]+$|$)", re.IGNORECASE)
@@ -898,6 +943,12 @@ def _is_quant_directory(segment: str) -> bool:
     return _select_quant_match(segment) is not None
 
 
+def is_tagged_root_build(key: str) -> bool:
+    """Q4_K_M-Paired/..., which Q4_K_M also named once; distilled/Q4_K_M-Paired/... never was."""
+    folders = key.replace("\\", "/").split("/")[:-1]
+    return _gguf_names.in_tagged_quant_folder(key) and all(map(_is_quant_directory, folders))
+
+
 def gguf_variant_key(filename: str) -> str:
     """Persisted identity: keep the bare token when unambiguous so stored pins, manifests, markers resolve."""
     path = filename.replace("\\", "/")
@@ -909,6 +960,8 @@ def gguf_variant_key(filename: str) -> str:
         return _unknown_gguf_variant_key(path)
     parents = path.rpartition("/")[0]
     if any(segment and not _is_quant_directory(segment) for segment in parents.split("/")):
+        return _unknown_gguf_variant_key(path)
+    if _gguf_names.in_tagged_quant_folder(path):
         return _unknown_gguf_variant_key(path)
     return quant
 
@@ -978,8 +1031,11 @@ def _apply_gguf_display_labels(
             )
         elif variant.quant.lower() != (_plain_key(variant) or "").lower():
             collides = scopes.get(_variant_scope_label(variant.filename).lower(), 0) > 1
+            scope = _variant_scope_label(variant.filename, with_stem = collides)
             variant.display_label = (
-                f"{token} · {_variant_scope_label(variant.filename, with_stem = collides)}"
+                scope
+                if _gguf_names.is_tagged_quant_folder(scope, _gguf_stem(variant.filename))
+                else f"{token} · {scope}"
             )
         elif root_label and "/" not in variant.filename.replace("\\", "/"):
             variant.display_label = f"{variant.quant} · {root_label}"
@@ -1051,7 +1107,8 @@ def list_empty_gguf_variant_dirs(repo_id: str, root: Optional[Path] = None) -> s
                 if sub.is_symlink() or not sub.is_dir():
                     continue
                 quant = quant_token_with_bpw(sub.name)
-                if not quant:
+                # An empty Q4_K_M-Paired folder says nothing about Q4_K_M.
+                if not quant or _gguf_names.is_tagged_quant_folder(sub.name, sub.name):
                     continue
                 has_child = any(sub.iterdir())
             except OSError:
@@ -1550,6 +1607,8 @@ def list_local_gguf_variants(
         except OSError:
             size = 0
         rel = relative_name(file, root)
+        if is_ideogram4_unconditional_gguf(str(root), rel, local_path = file):
+            continue
         if _is_local_mtp_drafter(file, custom_root, rel):
             continue
         from utils.models.model_config import _extract_quant_label as _loader_quant

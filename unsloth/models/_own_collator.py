@@ -2,6 +2,8 @@
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
 from collections.abc import Mapping
+from functools import partial
+from inspect import signature
 
 
 def is_own_collator(collator, base):
@@ -140,6 +142,78 @@ def _completion_only(args, train_columns):
     return "prompt" in train_columns and "completion" in train_columns if wanted is None else wanted
 
 
+def padding_settings(collator, args, train_dataset):
+    """What `drop_padding` has to know, so that the shorter rows still fit this collator."""
+    from unsloth_zoo.padded_rows import drop_padding
+
+    from ._utils import _unsloth_dataset_column_names
+
+    if "collator" not in signature(drop_padding).parameters:
+        return {}
+    return {
+        "collator": collator,
+        "completion_only": bool(
+            _completion_only(args, _unsloth_dataset_column_names(train_dataset))
+        ),
+        "keeps_columns": getattr(args, "remove_unused_columns", True) is False,
+    }
+
+
+def _label_masked(batch, masks):
+    columns = [
+        [row.tolist() if hasattr(row, "tolist") else row for row in batch[name]]
+        for name in ("input_ids", *masks)
+    ]
+    return {
+        "labels": [
+            [token if all(bits) else -100 for token, *bits in zip(*row)] for row in zip(*columns)
+        ]
+    }
+
+
+def label_masked_evals(collator, args, train_dataset, eval_dataset):
+    """Masks of tokenized evaluation rows that TRL would drop, or leave to a collator that cannot pad them, become labels."""
+    from transformers import DataCollatorForSeq2Seq
+    from trl import SFTTrainer
+
+    from ._utils import _unsloth_dataset_column_names
+
+    train_columns = _unsloth_dataset_column_names(train_dataset)
+    prepared = "labels" not in train_columns or hasattr(
+        SFTTrainer, "_reject_skip_prepare_without_labels"
+    )
+    if (
+        eval_dataset is None
+        or (prepared and not _skips_preparation(args))
+        # A user's own collator may not pad labels, unless it gets them in training too.
+        or not (
+            _is_stock(collator)
+            or ("labels" in train_columns and isinstance(collator, DataCollatorForSeq2Seq))
+        )
+    ):
+        return eval_dataset
+    names = _mask_names(_completion_only(args, train_columns))
+
+    def labelled(rows):
+        columns = _unsloth_dataset_column_names(rows)
+        masks = [name for name in names if name in columns]
+        if not hasattr(rows, "map") or getattr(rows, "_format_type", None) == "custom":
+            return rows
+        if not masks or "labels" in columns or "input_ids" not in columns:
+            return rows
+        return rows.map(
+            _label_masked,
+            batched = True,
+            fn_kwargs = {"masks": masks},
+            remove_columns = masks if _is_stock(collator) else None,
+        )
+
+    if isinstance(eval_dataset, dict):
+        made = {name: labelled(rows) for name, rows in eval_dataset.items()}
+        return made if any(made[name] is not eval_dataset[name] for name in made) else eval_dataset
+    return labelled(eval_dataset)
+
+
 def let_processor_pad(collator):
     held = getattr(collator, "tokenizer", None)
     if not hasattr(held, "pad") and hasattr(held, "tokenizer"):
@@ -180,3 +254,63 @@ def loss_is_masked_later(
         )
 
     return any(masked(names) for names in (train, *evals))
+
+
+def _is_stock(collator):
+    from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
+    if isinstance(collator, DataCollatorForSeq2Seq):
+        return not is_own_collator(collator, DataCollatorForSeq2Seq)
+    return (
+        isinstance(collator, DataCollatorForLanguageModeling)
+        and not is_own_collator(collator, DataCollatorForLanguageModeling)
+        and not collator.mlm
+    )
+
+
+def plain_rows_collator(collator, args, tokenizer):
+    """For datasets without labels or masks: what a run with only such datasets would use."""
+    from transformers import DataCollatorForLanguageModeling
+
+    if not _is_stock(collator):
+        return None
+    if not hasattr(tokenizer, "pad") and hasattr(tokenizer, "tokenizer"):
+        tokenizer = tokenizer.tokenizer
+    elif isinstance(collator, DataCollatorForLanguageModeling):
+        return collator
+    return DataCollatorForLanguageModeling(
+        tokenizer, mlm = False, pad_to_multiple_of = getattr(args, "pad_to_multiple_of", None)
+    )
+
+
+def _plain_rows_apart(collator, torch_call, plain, rows):
+    read = {"labels"}
+    if hasattr(collator, "completion_only_loss"):  # newer TRL collators read no masks
+        read.update(_mask_names(collator.completion_only_loss))
+    if not read.isdisjoint(rows[0]):
+        return torch_call(rows)
+    if collator.padding_free or "seq_lengths" in rows[0]:
+        batch = torch_call(rows)
+        padding = batch["input_ids"] == plain.tokenizer.pad_token_id
+        batch["labels"] = batch["labels"].masked_fill(padding, -100)
+        return batch
+    unread = _mask_names(True)
+    return plain([{k: v for k, v in row.items() if k not in unread} for row in rows])
+
+
+def keep_plain_rows_collator(trainer, plain):
+    """One dataset with labels or masks decides the trainer's collator. For rows without them, TRL's trains
+    padding that is already in `input_ids`, and Seq2Seq makes no labels."""
+    from transformers import DataCollatorForSeq2Seq
+
+    from ._utils import _unsloth_dataset_column_names
+
+    used = trainer.data_collator
+    if hasattr(used, "pad_token_id") and hasattr(used, "torch_call"):
+        used.torch_call = partial(_plain_rows_apart, used, used.torch_call, plain)
+    elif isinstance(used, DataCollatorForSeq2Seq):
+        evals = trainer.eval_dataset
+        evals = evals.values() if isinstance(evals, dict) else [evals]
+        columns = [set(_unsloth_dataset_column_names(rows)) for rows in evals if rows is not None]
+        if any("input_ids" in x and not x & {"labels", "image", "images"} for x in columns):
+            completion_only = bool(getattr(trainer.args, "completion_only_loss", None))
+            trainer.data_collator = _Labelled(used, completion_only)

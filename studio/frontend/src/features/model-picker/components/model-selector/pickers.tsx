@@ -2275,7 +2275,7 @@ const SoleQuantGgufDeviceRow = memo(function SoleQuantGgufDeviceRow({
                   together,
                 );
                 if (isChatGgufTask(c.task)) {
-                  await reconcileGgufPinsAfterDelete(c.repo_id, hfToken || undefined);
+                  await reconcileGgufPinsAfterDelete(c.repo_id, hfToken || undefined, variant.quant);
                 } else if (isPinned) {
                   actions.get().togglePinned(c.repo_id, variant.quant);
                 }
@@ -2710,6 +2710,7 @@ const EMPTY_SOLE_QUANT_ENTRIES: ReadonlyMap<
   SoleQuantEntry<SoleDownloadedQuant>
 > = new Map();
 const SOLE_QUANT_WORKERS = 6;
+const SOLE_QUANT_GATHER_MS = 50;
 
 function useSoleDownloadedQuants(
   repos: readonly CachedGgufRepo[],
@@ -2768,6 +2769,7 @@ function useSoleDownloadedQuants(
   if (readerRef.current === null) {
     readerRef.current = createSoleQuantReader<SoleDownloadedQuant>({
       workers: SOLE_QUANT_WORKERS,
+      gatherMs: SOLE_QUANT_GATHER_MS,
       // Disk only: the Hub is asked when the row is expanded.
       read: (target) => readSoleQuant(target, hfTokenRef.current),
       commit: (target, quant) => {
@@ -3575,7 +3577,7 @@ function GgufVariantExpander({
                         onConfirm: async (together) => {
                           await onDeleteVariant(v.quant, v.cache_ref ?? v.cache_path, together);
                           if (isChatGgufTask(pipelineTag)) {
-                            await reconcileGgufPinsAfterDelete(repoId, hfToken);
+                            await reconcileGgufPinsAfterDelete(repoId, hfToken, v.quant);
                           } else if (pinnedKeys.includes(pinKey(repoId, v.quant))) {
                             togglePinnedQuant(repoId, v.quant);
                           }
@@ -7873,7 +7875,7 @@ export function HubModelPicker({
                 );
                 refreshCachedLists();
                 if (isChatGgufTask(diffusionTaskById.get(entry.repoId.toLowerCase()))) {
-                  await reconcileGgufPinsAfterDelete(entry.repoId, hfToken || undefined);
+                  await reconcileGgufPinsAfterDelete(entry.repoId, hfToken || undefined, entry.quant);
                 } else {
                   togglePinned(entry.repoId, entry.quant);
                 }

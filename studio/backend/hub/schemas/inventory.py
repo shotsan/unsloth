@@ -46,6 +46,11 @@ class GgufVariantDetail(BaseModel):
     is_strata_ple: bool = False
     filename: str = Field(..., description = "GGUF filename (e.g., 'gemma-3-4b-it-Q4_K_M.gguf')")
     quant: str = Field(..., description = "Quantization label or internal GGUF variant key")
+    legacy_quant: Optional[str] = Field(
+        None,
+        exclude_if = lambda v: v is None,
+        description = "Shorter name an older version saved for this build",
+    )
     cache_path: Optional[str] = Field(
         None, description = "Owning cache repository for this complete variant"
     )
@@ -281,6 +286,8 @@ class LocalModelInfo(BaseModel):
     _scan_chat_capabilities: dict[Optional[str], dict] = PrivateAttr(default_factory = dict)
     _scan_unfinished: bool = PrivateAttr(False)
     _scan_gguf_unfinished: bool = PrivateAttr(False)
+    _scan_gguf_quants: frozenset[str] = PrivateAttr(frozenset())
+    _scan_in_custom_folder: bool = PrivateAttr(False)
     _scan_one_file_of: Optional[str] = PrivateAttr(None)
 
     id: str = Field(..., description = "Identifier to use for loading/training")

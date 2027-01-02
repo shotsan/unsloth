@@ -510,8 +510,10 @@ def PatchRL(FastLanguageModel):
 
         from unsloth.models._gc_train_scope import drop_whole_weights
 
+        from unsloth.utils.packing import cut_batch_to_rows
+
         drop_whole_weights(self)
-        inputs = self._prepare_inputs(inputs)
+        inputs = cut_batch_to_rows(self._prepare_inputs(inputs), self)
         # With a cache, transformers drops its packed-sequence mask and packed rows attend across (#3470).
         if "packed_seq_lengths" in inputs and "use_cache" not in inputs:
             from unsloth.models._utils import _forward_takes_use_cache
@@ -3756,6 +3758,19 @@ def _patch_trl_rl_trainers_impl(trainer_file = "grpo_trainer"):
         extra_args += length_check
 
         if trainer_file == "sft_trainer":
+            # TRL would train padding stored in rows. Goes before the `max_length` cut, which would cut left-padded text.
+            extra_args += (
+                "try:\n"
+                "    from unsloth_zoo.padded_rows import drop_padding, pads_rows\n"
+                "except ImportError:\n"
+                "    pass\n"
+                "else:\n"
+                "    if pads_rows(data_collator):\n"
+                "        from unsloth.models._own_collator import padding_settings\n"
+                "        _padding_settings = padding_settings(data_collator, args, train_dataset)\n"
+                "        train_dataset = drop_padding(train_dataset, processing_class, **_padding_settings)\n"
+                "        eval_dataset = drop_padding(eval_dataset, processing_class, **_padding_settings)\n"
+            )
             max_length_check = (
                 "if 'max_length' not in locals() and not hasattr(args, 'max_length'):\n"
                 "    pass\n"
@@ -4164,6 +4179,9 @@ def _patch_trl_rl_trainers_impl(trainer_file = "grpo_trainer"):
                 "if (formatting_func if 'formatting_func' in locals() else None) is None:\n"
                 "    warn_unread_pictures(model, data_collator, train_dataset, "
                 "eval_dataset if 'eval_dataset' in locals() else None)\n"
+                "from unsloth.models._own_collator import label_masked_evals, plain_rows_collator\n"
+                "if 'eval_dataset' in locals(): eval_dataset = label_masked_evals(data_collator, args, train_dataset, eval_dataset)\n"
+                "_plain_collator = plain_rows_collator(data_collator, args, __tokenizer)\n"
             )
         data_collator_check += (
             "from unsloth_zoo.vision_utils import UnslothVisionDataCollator\n"
@@ -4299,6 +4317,9 @@ def _patch_trl_rl_trainers_impl(trainer_file = "grpo_trainer"):
             "            _coef = _trainer_coef if _trainer_coef is not None else getattr(_config.get_text_config(), 'router_aux_loss_coef', None)\n"
             "            if _coef is not None:\n"
             "                _module.router_aux_loss_coef = _coef\n"
+            "if _plain_collator is not None:\n"
+            "    from unsloth.models._own_collator import keep_plain_rows_collator\n"
+            "    keep_plain_rows_collator(self, _plain_collator)\n"
             "pass\n"
         )
 
@@ -5669,9 +5690,8 @@ def _patch_base_reference_resume(cls):
         folder = os.path.join(resume_from_checkpoint, "ref")
         saved = os.path.isfile(os.path.join(folder, "adapter_config.json"))
         # With the marker, "ref/" is left from an older run in the same output_dir.
-        base = os.path.isfile(os.path.join(resume_from_checkpoint, BASE_REFERENCE_MARKER)) or (
-            was_base and not saved
-        )
+        marked = os.path.isfile(os.path.join(resume_from_checkpoint, BASE_REFERENCE_MARKER))
+        base = marked or (was_base and not saved)
         had_ref = "ref" in configs
         trainer_ref = getattr(self.model, "_unsloth_trainer_ref", False)
         added = saved and not had_ref and not base
@@ -5681,8 +5701,8 @@ def _patch_base_reference_resume(cls):
         before = None
         if saved and not base and (added or getattr(self.args, "precompute_ref_log_probs", False)):
             before = _reference_digest(self.model)
-        # The old ref's token tables would overwrite the model's, and another LoRA rank would stop the load.
-        self._unsloth_skip_old_ref = saved and base
+        # Skip a marked old ref: its token tables would overwrite the model's. Unmarked, it may be the real reference.
+        self._unsloth_skip_old_ref = marked and os.path.isdir(folder)
         try:
             result = load(self, resume_from_checkpoint, model = model, **kwargs)
         finally:
@@ -6302,6 +6322,8 @@ def patch_functions(
                     f"{indent}if getattr(getattr(model, 'vllm_engine', None), 'shared_weights', False):\n"
                     f"{indent}    self.llm = model.vllm_engine\n"
                     f"{indent}else:\n"
+                    f"{indent}    from unsloth.models.rl_replacements import _unsloth_vllm_builds_stock_classes\n"
+                    f"{indent}    _unsloth_vllm_builds_stock_classes()\n"
                     f"{indent}    {original.lstrip()}"
                 )
 

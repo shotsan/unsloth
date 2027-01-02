@@ -13,8 +13,7 @@ from os.path import commonprefix
 from typing import Any, Iterable, Optional
 
 from .grpo import (
-    _OPTION_CONTEXTS,
-    _READING_COLUMNS,
+    READING_PROMPTS,
     _TOOL_FIELDS,
     _content_text,
     _finite,
@@ -23,6 +22,8 @@ from .grpo import (
     _row_system_prompt,
     _turn_keys,
     map_rows,
+    reading_column,
+    rendered_history,
     row_tools_kwargs,
     text_token_count,
     tools_cell,
@@ -244,7 +245,7 @@ def _tool_call_form(render):
     adapted = form
     if refuses(form, any_ids):
         adapted = lambda turns: _nine_char_call_ids(form(turns))
-    # gpt-oss raises on text and thinking next to a call; transformers 5 fills in thinking itself.
+    # An unrepaired gpt-oss template raises on text and thinking next to a call. transformers 5 fills in thinking.
     if refuses(adapted, calls, content = "text", reasoning_content = "why", thinking = "why"):
         return lambda turns: adapted(_call_reasoning_in_content(turns))
     return adapted
@@ -555,44 +556,15 @@ def _responses_system(values: tuple, prompts: list[list[dict]]) -> Optional[str]
     return found.pop() or None if len(found) == 1 else None
 
 
-def _is_reading_text(dataset, column: str) -> bool:
-    for batch in dataset.select_columns([column]).iter(100):
-        for cell in batch[column]:
-            if cell is not None and not isinstance(cell, str):
-                return False
-            # Languages without spaces between words are not ASCII.
-            if cell and (len(cell.split()) > 1 or not cell.isascii()):
-                return True
-    return False
-
-
-def _reading_column(dataset, used: Iterable[Optional[str]]) -> Optional[str]:
-    by_name = {c.lower(): c for c in dataset.column_names}
-    context = by_name.get("context")
-    if context is not None and context in used:
-        return None
-    if context is not None and _is_reading_text(dataset, context):
-        return context
-    older = any(
-        name in by_name for name in _OPTION_CONTEXTS if name not in ("paragraph", "context")
-    )
-    found = [
-        by_name[name]
-        for name in _READING_COLUMNS
-        if name in by_name and by_name[name] not in used and not (older and name == "paragraph")
-    ]
-    return found[0] if len(found) == 1 and _is_reading_text(dataset, found[0]) else None
-
-
-def _asks_question(cols: dict) -> bool:
-    return str(cols["prompt"]).lower() == "question"
+def _text_goes_first(cols: dict) -> bool:
+    return str(cols.get("context")).lower() != "input"
 
 
 def _prompt_cell(example: dict, cols: dict) -> Any:
     value, context = example[cols["prompt"]], example.get(cols.get("context"))
     if isinstance(context, str) and context.strip() and isinstance(value, (str, type(None))):
         value_text, context = (value or "").strip(), context.strip()
-        if not _asks_question(cols):
+        if not _text_goes_first(cols):
             return f"{value_text}\n\n{context}".strip()
         if value_text and context not in value_text:
             return f"{context}\n\n{value_text}"
@@ -605,7 +577,7 @@ def _prompt_turns(
     raw = _prompt_cell(example, cols)
     prompts = _prompt_prefixes(example, cols, raw)
     system_prompt = system_prompt or _responses_system(responses, prompts)
-    if cols.get("context") and _asks_question(cols) and system_prompt:
+    if cols.get("context") and _text_goes_first(cols) and system_prompt:
         if (example[cols["context"]] or "").strip() in system_prompt:
             raw = example[cols["prompt"]]
     return _prompt_messages(raw, system_prompt), prompts
@@ -679,6 +651,39 @@ def _row_features(dataset, cols: dict, method: str) -> dict:
     return {"prompt": turns, "chosen": turns, "rejected": turns}
 
 
+def _graded_reply(dataset, cols: dict) -> str:
+    columns = list(dataset.column_names)
+    completion = cols["completion"]
+    rejected = _pick(columns, None, REJECTED_COLUMN_CANDIDATES, "rejected")
+    if rejected is None or _pick(columns, None, CHOSEN_COLUMN_CANDIDATES, "chosen") is None:
+        return completion
+    features = dataset.features
+    texts = [
+        name
+        for name in columns
+        if name not in (cols["prompt"], cols["label"])
+        and getattr(features[name], "dtype", None) in ("string", "large_string")
+    ]
+    replies = [name for name in texts if name != rejected]
+    if rejected not in texts or completion not in replies or len(replies) < 2:
+        return completion
+    # Graded replies match rejected on false-label rows; a mere copy of it matches true-label rows too.
+    seen, same = [0, 0], [dict.fromkeys(replies, 0) for _ in range(2)]
+    rows = dataset.select(range(min(len(dataset), 10_000)))
+    for row in rows.select_columns([cols["label"], *texts]):
+        if row[rejected]:
+            wrong = str(row[cols["label"]]).strip().lower() in _FALSE | {"0.0"}
+            seen[wrong] += 1
+            for name in replies:
+                same[wrong][name] += row[name] == row[rejected]
+    found = [
+        name
+        for name in replies
+        if 2 * same[True][name] > seen[True] and 2 * same[False][name] < seen[False]
+    ]
+    return found[0] if len(found) == 1 and not same[True][completion] else completion
+
+
 def build_preference_dataset(
     dataset,
     method: str,
@@ -692,30 +697,43 @@ def build_preference_dataset(
         raise PreferenceConfigError(f"Unknown preference method {method!r}.")
     columns = list(getattr(dataset, "column_names", None) or [])
     cols = resolve_columns(method, columns, settings, getattr(dataset, "features", None))
-    if not settings.get("prompt_column") and str(cols["prompt"]).lower() == "instruction":
+    if "completion" in cols and not settings.get("completion_column") and len(dataset):
+        cols["completion"] = _graded_reply(dataset, cols)
+    asked = "" if settings.get("prompt_column") else str(cols["prompt"]).lower()
+    context = next((c for c in columns if c.lower() == "input"), None)
+    if asked == "instruction" and context is not None:
         # Alpaca rows keep the text an instruction refers to in `input`; SFT and GRPO join them too.
-        context = next((c for c in columns if c.lower() == "input"), None)
         first_row = dataset[0] if len(dataset) else {}
         text_pair = all(
             isinstance(first_row.get(c), (str, type(None))) for c in (cols["prompt"], context)
         )
-        if context is not None and context not in cols.values() and text_pair:
+        if context not in cols.values() and text_pair:
             cols["context"] = context
-    elif not settings.get("prompt_column") and _asks_question(cols) and len(dataset):
-        text = _reading_column(dataset, cols.values())
+    elif asked in READING_PROMPTS and len(dataset):
+        # Two pairs can share the chosen reply and differ in the rejected one.
+        text = reading_column(dataset, cols.values(), rejected = cols.get("rejected"))
         question = dataset.select_columns([cols["prompt"]])[0][cols["prompt"]]
         if text is not None and isinstance(question, (str, type(None))):
             cols["context"] = text
     system_prompt = (settings.get("system_prompt") or "").strip() or None
     desc = f"Building {method_label(method)} pairs"
+    replies = [cols[key] for key in ("chosen", "rejected", "completion") if key in cols]
+    found_prompt = not (
+        settings.get("prompt_column") or cols["prompt"] is None or "context" in cols
+    )
 
     # `datasets` keys its cache on this function's code, not its callees: edit it when the rows change.
     def _rows(example):
         system = _row_system_prompt(example, system_prompt, cols.values())
-        if method == "kto" and "completion" in cols:
-            return [_kto_row(example, cols, system)]
-        row = _paired_row(example, cols, system)
-        if method != "kto":
+        history = found_prompt and rendered_history(
+            example[cols["prompt"]], system, *map(example.get, replies)
+        )
+        read = {**cols, "prompt": None} if history else cols
+        graded = method == "kto" and "completion" in cols
+        row = (_kto_row if graded else _paired_row)(example, read, system)
+        if history:
+            row["prompt"] = _prompt_messages(history, system)
+        if graded or method != "kto":
             return [row]
         return [
             {"prompt": row["prompt"], "completion": row[key], "label": label}

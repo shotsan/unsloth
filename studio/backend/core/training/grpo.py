@@ -1269,6 +1269,62 @@ def _infinity_sign(text: str, is_reference: bool) -> Optional[int]:
     return (-1 if found[1] else 1) if found else None
 
 
+_MATRIX_KIND = _re.compile(r"[bBp]?(?:small)?matrix|array")
+_MATRIX_ROW = _re.compile(r"\\\\(?:\s*\[[^\[\]]*\])?")
+_MATRIX_ENTRY = _re.compile(_COORDINATE)
+_MATRIX_FACTOR = _re.compile(
+    r"(?:[\d)}\]^+/·×-]|(?<!\*)\*|(?<![A-Za-z])[A-Za-z]|\\(?:cdot|times|pi))\s*(?:\\left\s*)?[(\[]?\s*$"
+)
+
+
+def _matrix(text: str) -> tuple[str, Optional[list[list[float]]], str, bool]:
+    before, _, rest = text.rpartition("\\begin")
+    kind, named, rest = rest.partition("}")
+    body, closed, after = rest.partition("\\end")
+    if not _MATRIX_KIND.fullmatch(kind.strip("{ ")):
+        return before, None, after, bool(named)
+    if len(body) > 2048:
+        return before, None, after, bool(closed)
+    if not closed:
+        body = _re.sub(r"(?<!\\)\\(?:en?)?$", "", body)
+    if "array" in kind:
+        body = body.partition("}")[2]
+    rows = _MATRIX_ROW.split(_plain_math(body).replace("\N{MINUS SIGN}", "-").strip())
+    cells = [[cell.strip() for cell in row.split("&")] for row in rows if row.strip()]
+    if not cells or not all(_MATRIX_ENTRY.fullmatch(cell) for row in cells for cell in row):
+        return before, None, after, bool(closed)
+    numbers = [[parse_number("".join(cell.split())) for cell in row] for row in cells]
+    if None in sum(numbers, []):
+        return before, None, after, bool(closed)
+    return before, numbers, after.partition("}")[2], bool(closed)
+
+
+def _matrix_match(reference: str, text: str, completion: Any, tolerance: float) -> Optional[bool]:
+    before, want, after, closed = _matrix(_without_math_marks(reference.strip(" .\n")))
+    layout = (r"\left", r"\right", "(", ")", "[", "]")
+    for mark in layout:
+        before, after = before.replace(mark, ""), after.replace(mark, "")
+    if not want or before.strip() or after.strip() or not closed or sum(map(len, want)) < 2:
+        return None
+    if "\\begin" in text:
+        before, got, after, closed = _matrix(text)
+        if got is None:
+            return None if closed else False
+        if "^" in after or any(map(str.isdecimal, after)) or _MATRIX_FACTOR.search(before[-64:]):
+            return None
+        return len(got) == len(want) and all(
+            _all_close(row, values, tolerance) for row, values in zip(got, want)
+        )
+    values = sum(want, [])
+    if 1 in (len(want), len(want[0])):
+        found = _coordinates(text, False)
+        if found and len(found) == len(values):
+            return _all_close(found, values, tolerance)
+    # One number is no matrix, unless other boxes hold the other entries.
+    alone = _MATRIX_ENTRY.fullmatch(_without_math_marks(text.strip(" .\n")))
+    return False if alone and _completion_text(completion).count("\\boxed{") < 2 else None
+
+
 def _numeric_match(spec: dict) -> Callable:
     mode = spec.get("extract") or "auto"
     tolerance = float(spec.get("tolerance", DEFAULT_TOLERANCE) or 0.0)
@@ -1294,6 +1350,11 @@ def _numeric_match(spec: dict) -> Callable:
             if same is not None:
                 scores.append(1.0 if same else 0.0)
                 continue
+            if mode != "last_number" and "\\begin" in reference:
+                same = _matrix_match(reference, text, completion, tolerance)
+                if same is not None:
+                    scores.append(1.0 if same else 0.0)
+                    continue
             pair = _coordinates(reference, True) if mode != "last_number" else None
             if pair is not None:
                 found = _coordinates(text, False) or []
@@ -1638,6 +1699,73 @@ def _is_empty(message: dict) -> bool:
     return not message["content"].strip() and not message.get("tool_calls")
 
 
+_TEMPLATE_MARK = _re.compile(
+    r"""\s | \#{1,6} | : | \[/?INST\] | </?s> | <(?:bos|eos|(?:start|end)_of_turn)>
+    | \[\|[a-z_]{1,40}\|\] | <(?![|\uff5c]?(?:image|img|audio|video))
+        (?:[|\uff5c][^<>\n]{1,40} | [^<>\n]{1,40}[|\uff5c])>
+    | \b(?:system|user|human|assistant|model|gpt|bot)\b(?=[ \t]*[:\n<])""",
+    _re.I | _re.X,
+)
+_TEMPLATE_ROLE = _re.compile(
+    r"(?P<assistant>/INST|assistant|model|gpt|bot)|(?P<user>user|human|INST)|(?P<system>system)",
+    _re.I,
+)
+_TEMPLATE_GAP = 120
+
+
+def _marks_role(gap: str, role: Optional[str]) -> bool:
+    position = 0
+    while position < len(gap):
+        mark = _TEMPLATE_MARK.match(gap, position)
+        if mark is None:
+            return False
+        position = mark.end()
+    named = [found.lastgroup for found in _TEMPLATE_ROLE.finditer(gap)]
+    return (named[-1] if named else None) == role
+
+
+def _is_rendered(text: str, turns: list[dict]) -> bool:
+    position = 0
+    for turn in turns:
+        content, start = turn["content"].strip(), position
+        if not content:
+            return False
+        while True:
+            start = text.find(content, start, position + _TEMPLATE_GAP + len(content))
+            if start < 0:
+                return False
+            if _marks_role(text[position:start], turn["role"]):
+                break
+            start += 1
+        position = start + len(content)
+    rest = text[position:]
+    return len(rest) <= _TEMPLATE_GAP and (
+        _marks_role(rest, None) or _marks_role(rest, "assistant")
+    )
+
+
+def rendered_history(
+    text: Any, system_prompt: Optional[str], *conversations: Any
+) -> Optional[list[dict]]:
+    """Shared turns before the last reply, if `text` renders them; `system_prompt` replaces a system turn it omits."""
+    if not isinstance(text, str) or not _TEMPLATE_MARK.match(text.lstrip()):
+        return None
+    history = None
+    for turns in map(_messages, conversations):
+        if not turns or len(turns) < 2 or turns[-1]["role"] != "assistant":
+            return None
+        if history is not None and turns[:-1] != history:
+            return None
+        history = turns[:-1]
+    if not history or history[-1]["role"] != "user" or any("tool_calls" in t for t in history):
+        return None
+    if _is_rendered(text, history):
+        return history
+    if history[0]["role"] == "system" and len(history) > 1 and _is_rendered(text, history[1:]):
+        return history[1:] if system_prompt else history
+    return None
+
+
 def _turn_keys(dataset, columns, wanted) -> set:
     features = getattr(dataset, "features", None) or {}
     found: set = set()
@@ -1803,13 +1931,98 @@ def _final_assistant(value: Any) -> Optional[str]:
 
 
 _ALPACA_PROMPT = ("instruction", "input")
-_CONTEXT_QA = ("context", "question")
 _READING_COLUMNS = ("passage", "article", "paragraph")
-_READING_PAIRS = tuple((name, "question") for name in _READING_COLUMNS)
+READING_PROMPTS = ("question", "query", "instruction")
 _OPTION_CONTEXTS = ("premise", "goal", "sentence", "startphrase", "context", *_READING_COLUMNS)
-_OPTION_PAIRS = tuple((name, "question") for name in _OPTION_CONTEXTS[:4])
-_PROMPT_PAIRS = (_ALPACA_PROMPT, _CONTEXT_QA, *_READING_PAIRS, *_OPTION_PAIRS)
+_PROMPT_PREFIXES = ("instruction", *_OPTION_CONTEXTS, "document")
 _CHOICE_COLUMNS = ("choices", "options")
+
+
+def _changes_answers(dataset, column: str, asked: str, answers: list[str]) -> bool:
+    """Whether most questions would contradict themselves without the text, as "Compute 7" after "Double"."""
+    questions: dict = {}
+    seen = 0
+    for batch in dataset.select_columns(list({column, asked, *answers})).iter(100):
+        given = zip(*(batch[name] for name in answers))
+        for text, question, answer in zip(batch[column], batch[asked], given):
+            # Hashes, since 10,000 long answers would fill the memory.
+            texts = questions.setdefault(hash(str(question).strip()), {})
+            texts.setdefault(str(text or "").strip(), []).append(hash(str(answer)))
+            seen += 1
+        if seen >= 10_000:
+            break
+    changed = 0
+    for texts in questions.values():
+        found = [set(given) for given in texts.values()]
+        kinds, each = len(set().union(*found)), sum(map(len, found))
+        # Every text has just one answer, or a few that never come back beside another text. Many say
+        # nothing: after "Summarize" each row has its own, whatever its topic.
+        if len(found) > 1 and kinds > 1 and (each == len(found) or each == kinds <= 10):
+            changed += sum(map(len, texts.values()))
+    return 2 * changed > seen
+
+
+def _holds_texts(dataset, column: str) -> Optional[bool]:
+    """Whether a column holds texts to read (True), repeating topics (False), or ids and links (None)."""
+    topics, rows, ids, seen = set(), 0, 0, 0
+    streams = not hasattr(dataset, "__len__")
+    for batch in dataset.select_columns([column]).iter(100):
+        # Blank rows can lead a file; only a stream pays to read past them.
+        seen += len(batch[column]) if streams else sum(map(bool, batch[column]))
+        for cell in batch[column]:
+            if cell is not None and not isinstance(cell, str):
+                return None
+            cell = (cell or "").strip()
+            words = cell.split()
+            if len(words) < 2 and cell.isascii() and not cell.endswith((".", "!", "?")):
+                if not cell.isalpha():
+                    ids += bool(cell)
+                    continue
+            elif (
+                len(words) > 3 or len(cell) > 40 or _re.search(r"[.!?:;,\u3002\uff01\uff1f]", cell)
+            ):
+                return True
+            topics.add(cell)
+            rows += 1
+        if seen >= 10_000:
+            break
+    if 2 * len(topics) > rows:
+        return True
+    return False if rows > ids else None
+
+
+def reading_column(
+    dataset,
+    used: Iterable[Optional[str]],
+    columns: Optional[Iterable[str]] = None,
+    rejected: Optional[str] = None,
+) -> Optional[str]:
+    """`used` is the prompt column and then the columns with the answers."""
+    asked, *answers = used = list(used)
+    answers = [name for name in answers if name and name != rejected]
+    by_name = {c.lower(): c for c in columns or dataset.column_names}
+    context = by_name.get("context")
+    if context is not None and context in used:
+        return None
+    names = {name for name in by_name if by_name[name] not in used and name != "context"}
+    found = [by_name[name] for name in ("passage", "article") if name in names]
+    if not any(c in by_name for c in _OPTION_CONTEXTS if c not in ("context", "paragraph")):
+        found = [by_name[name] for name in ("paragraph", "document") if name in names][:1]
+    topics = []
+    for name in ([] if context is None else [context]) + (found if len(found) == 1 else []):
+        holds = _holds_texts(dataset, name)
+        if holds:
+            return name
+        if holds is False:
+            topics.append(name)
+    # One of two real texts explains the answers better than a topic.
+    if not answers or len(found) > 1:
+        return None
+    return next((c for c in topics if _changes_answers(dataset, c, asked, answers)), None)
+
+
+class _FoundPrompt(str):
+    """A prompt column nobody asked for, so the eval split is read by the same rule."""
 
 
 class _ChoicePrompt(tuple):
@@ -2052,8 +2265,9 @@ def _first_prompt_row(dataset, column: str) -> Optional[dict]:
     if not len(dataset):
         return None
     fields = {column, "answers", "ground_truth", "reward_model", "reward_spec"}
-    fields.update(prefix for prefix, prompt in _PROMPT_PAIRS if prompt == column)
-    sample = dataset.select_columns([c for c in dataset.column_names if c in fields])
+    names = dataset.column_names
+    fields.update(c for c in names if c.lower() in _PROMPT_PREFIXES)
+    sample = dataset.select_columns([c for c in names if c in fields])
     first = sample[0]
     if usable(first[column]):
         return first
@@ -2085,9 +2299,10 @@ def build_prompt_dataset(
         for name in choice[-choice.width :]:
             if name not in columns:
                 raise GRPOConfigError(f"Expected a {name} column in the eval dataset.")
-    pair = prompt_column if prompt_column in _PROMPT_PAIRS else None
+    pair = prompt_column if isinstance(prompt_column, tuple) else None
     source = pair[1] if pair else prompt_column
     options = () if prompt_column else option_columns(columns)
+    found_prompt = not prompt_column or isinstance(prompt_column, _FoundPrompt)
     if options and _default_prompt_column(columns) is None:
         source = next((name for name in _OPTION_CONTEXTS if name in columns), None)
     column = source or _default_prompt_column(columns)
@@ -2096,16 +2311,11 @@ def build_prompt_dataset(
     if answer_col == prompt_col and _final_assistant((first_row or {}).get(prompt_col)) is not None:
         answer_col = None
     if not prompt_column:
-        if prompt_col == "input" and answer_col == "output":
+        if prompt_col == "input" and answer_col != "instruction":
             pair = _ALPACA_PROMPT
-        elif prompt_col == "question" and answer_col not in (None, "context"):
-            pair = _CONTEXT_QA
-            if "context" not in columns:
-                # `paragraph` counts only when no other name for the text is there.
-                older = any(c in columns for c in _OPTION_CONTEXTS if c != "paragraph")
-                sources = [p for p in _READING_PAIRS if p[0] in columns and p[0] != answer_col]
-                sources = [p for p in sources if not (older and p[0] == "paragraph")]
-                pair = sources[0] if len(sources) == 1 else None
+        elif prompt_col in READING_PROMPTS:
+            text = reading_column(dataset, (prompt_col, answer_col))
+            pair = (text, prompt_col) if text else None
     if pair and not all(
         key in columns and isinstance((first_row or {}).get(key), (str, type(None))) for key in pair
     ):
@@ -2152,6 +2362,13 @@ def build_prompt_dataset(
         and first_row is not None
         and _final_assistant(first_row.get(prompt_col)) is not None
     )
+    # Preference files can hold the history twice: as text in `prompt` and as turns in the replies.
+    sides = ()
+    if found_prompt and not pair and not choice:
+        replies = (("chosen", "rejected"), ("completion",))
+        sides = next((names for names in replies if {*names} <= {*columns}), ())
+    if sides and isinstance((first_row or {}).get(prompt_col), str):
+        prompt_col = _FoundPrompt(prompt_col)
     selected = (
         choice or pair or prompt_col,
         answer_col or (prompt_col if answer_from_messages else None),
@@ -2161,10 +2378,15 @@ def build_prompt_dataset(
 
     def _row(example):
         prompt = example[prompt_col]
+        system = _row_system_prompt(example, system_prompt, (prompt_col, answer_col))
+        if sides:
+            history = rendered_history(prompt, system, *(example[side] for side in sides))
+            if history:
+                prompt = [{key: turn[key] for key in ("role", "content")} for turn in history]
         if pair == _ALPACA_PROMPT:
             prefix = _content_text(example[pair[0]]).strip()
             prompt = f"{prefix}\n\n{_content_text(prompt).strip()}".strip()
-        elif pair == _CONTEXT_QA:
+        elif pair and pair[0].lower() == "context":
             prompt = _content_text(prompt).strip()
         if choice and isinstance(prompt, str) and prompt.strip():
             prompt = _with_choices(
@@ -2173,9 +2395,8 @@ def build_prompt_dataset(
         # The context can mention every option without listing its label.
         if pair and pair != _ALPACA_PROMPT and isinstance(prompt, str) and prompt.strip():
             prefix = _content_text(example[pair[0]]).strip()
-            if prefix and (pair == _CONTEXT_QA or prefix not in example[prompt_col]):
+            if prefix and prefix not in example[prompt_col] and prefix not in (system or ""):
                 prompt = f"{prefix}\n\n{prompt.strip()}"
-        system = _row_system_prompt(example, system_prompt, (prompt_col, answer_col))
         out = {"prompt": prompt_messages(prompt, system)}
         if answer_col is not None:
             # The keyword invalidates cached maps that dropped answers from null-padded structs.
