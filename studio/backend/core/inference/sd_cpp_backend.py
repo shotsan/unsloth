@@ -3767,6 +3767,7 @@ class _SdState:
     weights_prompt: bool = True
     processor_notice: Optional[str] = None
     engine_build: Optional[dict] = None
+    crash_restarted: bool = False
 
     def spawn_env(self) -> Optional[dict[str, str]]:
         return dict(self.child_env) or None
@@ -4071,20 +4072,27 @@ def _memory_policy(memory_mode: Optional[str], cpu_offload: bool) -> str:
     return OFFLOAD_NONE
 
 
+def _nvidia_smi_card_mib(ordinal: Optional[int]) -> "tuple[Optional[int], Optional[int]]":
+    from core.inference.diffusion_device import smi_free_total_mib
+    try:
+        free, total = smi_free_total_mib(0 if ordinal is None else int(ordinal))
+        # A CPU torch lists no CUDA devices; a sole unmasked card is unambiguous.
+        if free is None and not ordinal and os.environ.get("CUDA_VISIBLE_DEVICES") is None:
+            free, total = _sole_nvidia_card_mib()
+        if free is None and ordinal is not None:
+            free, total = _torchless_card_mib(int(ordinal))
+        return free, total
+    except Exception:  # noqa: BLE001 -- a size of "[N/A]" is no reading
+        return None, None
+
+
 def _unmeasured_card_free_mib(
     klass: Optional[str], description: Optional[str], ordinal: Optional[int]
 ) -> "tuple[Optional[int], Optional[int]]":
     try:
         if klass == "cuda":
-            from core.inference.diffusion_device import smi_free_total_mib
-
-            free, total = smi_free_total_mib(0 if ordinal is None else int(ordinal))
-            # A CPU torch lists no CUDA devices; a sole unmasked card is unambiguous.
-            if free is None and not ordinal and os.environ.get("CUDA_VISIBLE_DEVICES") is None:
-                free, total = _sole_nvidia_card_mib()
-            if free is None and ordinal is not None:
-                free, total = _torchless_card_mib(int(ordinal))
-            return free, total
+            free, total = _nvidia_smi_card_mib(ordinal)
+            return (free, total) if free is not None else _ram_of_a_shared_card_mib()
         from core.inference.video_minimax_h3 import amdgpu_vram_reading, vulkan_device_is_amd
         if klass == "vulkan" and vulkan_device_is_amd(description):
             free, total = amdgpu_vram_reading()
@@ -4093,6 +4101,22 @@ def _unmeasured_card_free_mib(
     except Exception:  # noqa: BLE001 -- an unreadable card keeps the offload
         pass
     return None, None
+
+
+def _ram_of_a_shared_card_mib() -> "tuple[Optional[int], Optional[int]]":
+    """(free, total) MiB of a card whose memory is the RAM (DGX Spark): nvidia-smi has no size for it."""
+    from core.inference.diffusion_small_host import host_commit_mib, host_ram_mib
+    from core.inference.llama_cpp import LlamaCppBackend
+
+    if not LlamaCppBackend._integrated_cuda_selection_is_all_shared(None):
+        return None, None
+    total, available = host_ram_mib()
+    readings = [free for free in (available, host_commit_mib()) if free is not None]
+    if not total or not readings:
+        return None, None
+    # CUDA may say more than the computer has.
+    pool = max(LlamaCppBackend._integrated_cuda_pool_total_mib().values(), default = total)
+    return min(*readings, pool, total), min(pool, total)
 
 
 def _torchless_card_mib(ordinal: int) -> "tuple[Optional[int], Optional[int]]":
@@ -4896,6 +4920,16 @@ def _offload_vae_flags(
             limit = _offload_card_limit_mib(
                 klass, description, ordinal, _radeon_of_several_mib(row)
             )
+            if (
+                limit is not None
+                and klass == "cuda"
+                # A size from nvidia-smi is memory of the card's own, also on an RTX Spark.
+                and _nvidia_smi_card_mib(ordinal)[0] is None
+                and _ram_of_a_shared_card_mib()[0] is not None
+            ):
+                # The weights wait in the same memory.
+                spare = _offload_host_spare_mib(files)
+                limit = limit if spare is None else min(limit, spare)
         # An integrated card reports the little it reserves, but renders from the RAM: read below.
         if limit is None and off_torch_vulkan:
             limit = _offload_card_limit_mib(
@@ -7080,7 +7114,7 @@ class SdCppDiffusionBackend:
                     and state.server is not None
                     and not state.server.is_alive()
                 )
-                if server_gone and not self._ended_for_job(state):
+                if server_gone and not self._starts_again(state):
                     self._state = None
                     self._retire_replicas_locked()
                     raise RuntimeError(DIFFUSION_NOT_LOADED_MSG)
@@ -7735,7 +7769,8 @@ class SdCppDiffusionBackend:
                                 if server is None:
                                     self._end_replacement(state.server)
                         if server is None:
-                            raise _with_low_vram_budget_hint(state, exc)
+                            exc = _with_low_vram_budget_hint(state, exc)
+                            raise self._with_restart_hint(state, exc)
                         old_server = state.server
                         state = replace(state, server = server)
                         if vram_budget is not None:
@@ -7994,6 +8029,16 @@ class SdCppDiffusionBackend:
         """Studio ended the server to stop a render: load stays, next request restarts it."""
         return getattr(state.server, "ended_for_job", False) is True
 
+    def _starts_again(self, state: _SdState) -> bool:
+        return self._ended_for_job(state) or not state.crash_restarted
+
+    def _with_restart_hint(self, state: _SdState, exc: Exception) -> Exception:
+        if isinstance(exc, SdCppCancelled) or state.server.is_alive():
+            return exc
+        if self._ended_for_job(state) or not self._starts_again(state):
+            return exc
+        return RuntimeError(f"{exc} {sd_cpp_args_mod.ENGINE_RESTARTS_HINT}")
+
     def _other_programs_changed(self, state: _SdState) -> bool:
         if state.mode != "server" or self._cpu_backend_forced or self._replicas is not None:
             return False
@@ -8005,6 +8050,12 @@ class SdCppDiffusionBackend:
             old_server = state.server
             if self._ended_for_job(state):
                 logger.info("sd-server was ended to stop a render; starting it again")
+            elif not old_server.is_alive():
+                logger.warning(
+                    "sd-server stopped unexpectedly; starting it again once for this load"
+                )
+                old_server.stop()
+                state = replace(state, crash_restarted = True)
             else:
                 logger.info(
                     "Other programs left too little or more room on the graphics card; starting sd-server again"
@@ -8651,7 +8702,7 @@ class SdCppDiffusionBackend:
             and state.server is not None
             and state.server is not self._replacing_server
             and not state.server.is_alive()
-            and not self._ended_for_job(state)
+            and not self._starts_again(state)
         ):
             with self._lock:
                 # Re-checked under lock: a generation stopping it for replacement marks it first.
@@ -8807,7 +8858,7 @@ class _SdCppReplicaLane(SdCppDiffusionBackend):
         super().__init__()
         self._state = state
 
-    def _ended_for_job(self, state: _SdState) -> bool:
+    def _starts_again(self, state: _SdState) -> bool:
         return False
 
     def _restart_server_on_cpu_backend(self, *_args: Any, **_kwargs: Any) -> Optional[SdCppServer]:
