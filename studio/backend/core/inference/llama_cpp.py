@@ -2123,6 +2123,20 @@ def _native_linux_system_rocm_lib_dirs(binary_dir: str = "") -> "list[str]":
     return out
 
 
+def _system_rocm_copies_old_bytes(lib_dirs: Iterable[str]) -> bool:
+    """rocm-systems issue 14886: of two small uploads in a row the second can write old bytes. Repaired in HIP 7.17 (ROCm 10.2)."""
+    from utils.hardware.amd import amd_kfd_hides_cache_line
+
+    # llama-server loads libamdhip64.so.7; where the installed ROCm has none, the bundle's is used.
+    hip = next(
+        (f"{d}/libamdhip64.so.7" for d in lib_dirs if os.path.exists(f"{d}/libamdhip64.so.7")), None
+    )
+    if hip is None:
+        return False
+    version = re.search(r"\.so\.7\.(\d+)", os.path.basename(os.path.realpath(hip)))
+    return version is not None and int(version[1]) < 17 and amd_kfd_hides_cache_line()
+
+
 # Artifacts are content no plan has; numbered lists are excluded as error-prone. Bounded runs limit backtracking.
 _CLOSED_CODE_FENCE = re.compile(
     r"(?<!`)(?P<bf>`{3,})(?!`)[^\r\n]{0,600}\r?\n[\s\S]{1,4000}?\r?\n[ \t>]*(?P=bf)`*[ \t]*(?:\r?\n|\Z)"
@@ -46590,6 +46604,8 @@ class LlamaCppBackend:
                     and LlamaCppBackend._system_rocm_hides_gpu(binary, _system_rocm)
                 ):
                     lib_dirs.extend(_system_rocm)
+                    if _system_rocm_copies_old_bytes(_system_rocm):
+                        env.setdefault("AMD_OPT_FLUSH", "0")
             lib_dirs.append(binary_dir)
             lib_dirs.extend(_oneapi_lib_dirs(binary_dir))
             _arch = platform.machine()
@@ -59583,6 +59599,7 @@ class LlamaCppBackend:
                 self._commit_cut_card = False
                 _desktop_mib = _ctx_others_mib = 0
                 _ctx_lent = _lent_ubatch = _nemochonk_ub_kept = _nemochonk_one_24gb = False
+                _nemochonk_ctx_added = False
                 _inkling_8gb = False
                 self._nemochonk_ub_by_studio = False
                 self._nemochonk_by_hand = _nemochonk_set_by_hand(intent, os.environ)
@@ -68472,6 +68489,7 @@ class LlamaCppBackend:
                                 and n_parallel == 2
                                 and len(_detected_gpus or ()) == 1
                                 and self._mtp_draft_gpu_backend(binary) == "cuda"
+                                and not getattr(_LENT_CONTEXT_PLAN, "off", False)
                                 and _nemochonk_24gb_longer_ctx(
                                     self._architecture,
                                     binary,
@@ -68481,6 +68499,7 @@ class LlamaCppBackend:
                                     total_by_idx.get(_detected_gpus[0][0]),
                                 )
                             ):
+                                _nemochonk_ctx_added = _kept_ctx < _searched_ctx
                                 _kept_ctx = min(
                                     _searched_ctx, _kept_ctx + _NEMOCHONK_LONG_CTX_24GB_MORE
                                 )
@@ -79248,6 +79267,13 @@ class LlamaCppBackend:
                                 _own_cache_ram,
                                 _nemochonk_one_24gb,
                             )
+                            # The experts that the longer context moves to RAM can leave none for their cache.
+                            if _nemochonk_ctx_added and not _argv_moe_cache_auto(_spawn_argv):
+                                logger.info(
+                                    "Planning again with the shorter context: the longer one leaves too "
+                                    "little RAM for the expert cache."
+                                )
+                                _nemochonk_again = _LentContextPlan(last = False)
                         _draft_floor_hit = _draft_ctx_floor_hit(
                             parse_ctx_override(_spawn_argv) or 0,
                             getattr(self, "_architecture", None),
@@ -89030,6 +89056,7 @@ class LlamaCppBackend:
             with_shorter_copies,
         )
         from core.inference.chat_media_swap import ask_before_paid
+        from core.inference.deep_research_note import note_deep_research
         from core.inference.mcp_image import note_attached_image
 
         from state.tool_policy import (
@@ -89061,6 +89088,18 @@ class LlamaCppBackend:
             messages = note_attached_image(
                 messages, mcp_image_targets(_gguf_active_tool_names(tools))
             )
+        if max_tool_iterations > 0:
+            _studio_tools = (
+                [
+                    tool
+                    for tool in tools or ()
+                    if isinstance(tool, dict)
+                    and (tool.get("function") or {}).get("name") not in client_tool_names
+                ]
+                if client_tool_names
+                else tools
+            )
+            messages = note_deep_research(messages, _studio_tools, tool_choice)
         # Copied, so an earlier copy of an attachment can give way to a newer one below.
         conversation = [
             dict(message) if message.get("name") == "search_knowledge_base" else message
