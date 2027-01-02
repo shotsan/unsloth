@@ -129,37 +129,17 @@ def test_is_denied_system_path_windows_allows_non_system(monkeypatch, path):
 
 
 @pytest.mark.parametrize(
-    "path, denied",
+    "path",
     [
-        (r"\\wsl$\Ubuntu\etc", True),
-        (r"\\wsl$\Ubuntu\etc.", True),
-        (r"\\wsl$\Ubuntu\.\etc", True),
-        (r"\\.\UNC\wsl$\Ubuntu\etc", True),
-        (r"\\wsl.localhost\Ubuntu\proc\1", True),
-        (r"\\wsl$\Ubuntu\sys", True),
-        (r"\\wsl$\Ubuntu\dev", True),
-        (r"\\wsl$\Ubuntu\boot", True),
-        (r"\\wsl$\Ubuntu\root", True),
-        (r"\\wsl$\Ubuntu\run", True),
-        (r"\\wsl$\Ubuntu\usr", True),
-        (r"\\?\UNC\wsl.localhost\Ubuntu\var\lib\apt", True),
-        (r"\\wsl$\Ubuntu\var\lib.", True),
-        (r"\\wsl$\Ubuntu\var\run", True),
-        (r"\\wsl$\Ubuntu\mnt", True),
-        (r"\\wsl$\Ubuntu\mnt\wsl", True),
-        (r"\\wsl$\Ubuntu\mnt\wslg", True),
-        (r"\\wsl$\Ubuntu\mnt\c", True),
-        (r"\\wsl$\Ubuntu\mnt\c.", True),
-        (r"\\wsl$\Ubuntu\mnt\c\Windows", True),
-        (r"\\wsl$\Ubuntu\home\u\projects\demo", False),
-        (r"\\wsl$\Ubuntu\var\tmp\work", False),
-        (r"\\wsl$\Ubuntu\mnt\data\proj", False),
-        (r"\\wsl$\Ubuntu\etc-backup", False),
+        r"\\wsl$\Ubuntu\usr\share\ollama\.ollama\models",
+        r"\\wsl.localhost\Ubuntu\root\.cache\huggingface\hub",
+        r"\\wsl$\Ubuntu\mnt\d\models",
     ],
 )
-def test_is_denied_system_path_windows_checks_wsl_linux_dirs(monkeypatch, path, denied):
+def test_models_inside_a_wsl_distro_stay_reachable(monkeypatch, path):
+    """Only linked folders refuse a distro's system directories."""
     _act_as_windows(monkeypatch)
-    assert studio_db.is_denied_system_path(path) is denied
+    assert studio_db.is_denied_system_path(path) is False
 
 
 _POSIX_SEP = pytest.mark.skipif(sys.platform == "win32", reason = "simulates a POSIX host")
@@ -406,12 +386,6 @@ def test_add_scan_folder_rejects_filesystem_root(monkeypatch):
         (r"\\server\share", ntpath, False),
         (r"\\nas\models", ntpath, False),
         ("//server/share", ntpath, False),
-        (r"\\wsl$\Ubuntu", ntpath, True),
-        (r"\\wsl.localhost\Ubuntu", ntpath, True),
-        (r"\\?\UNC\wsl.localhost\Ubuntu", ntpath, True),
-        ("//?/UNC/wsl.localhost/Ubuntu", ntpath, True),
-        ("//wsl$/Ubuntu", ntpath, True),
-        (r"\\wsl$\Ubuntu\home\u", ntpath, False),
         (r"\\?\C:" + "\\", ntpath, True),
         (r"\\.\C:" + "\\", ntpath, True),
         (r"\\?\C:", ntpath, True),

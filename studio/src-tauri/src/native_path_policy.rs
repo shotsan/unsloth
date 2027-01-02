@@ -1206,6 +1206,12 @@ pub(crate) fn reject_sensitive_document_folder(path: &Path) -> Result<(), String
             .into_iter()
             .map(PathBuf::from),
     );
+    if cfg!(windows) && is_wsl_home_path(&path.to_string_lossy()) {
+        return Err(
+            "The entire home folder of a WSL distribution cannot be linked as a document source."
+                .to_string(),
+        );
+    }
     if cfg!(windows) && is_wsl_sensitive_linux_path(&path.to_string_lossy()) {
         return Err(
             "Sensitive system or application folders cannot be linked as document sources."
@@ -1356,6 +1362,12 @@ fn is_wsl_share_text(text: &str) -> bool {
 fn is_wsl_virtual_fs_text(text: &str) -> bool {
     wsl_share_subpath(text)
         .is_some_and(|subpath| matches!(subpath.first().map(String::as_str), Some("dev" | "proc" | "sys")))
+}
+
+fn is_wsl_home_path(text: &str) -> bool {
+    wsl_share_subpath(text).is_some_and(|subpath| {
+        subpath.len() <= 2 && subpath.first().is_some_and(|top| top == "home")
+    })
 }
 
 fn is_wsl_sensitive_linux_path(text: &str) -> bool {
@@ -1862,6 +1874,25 @@ mod tests {
             r"\\server\share\etc",
         ] {
             assert!(!is_wsl_sensitive_linux_path(allowed), "{allowed}");
+        }
+    }
+
+    #[test]
+    fn wsl_home_folders_are_recognized_but_projects_inside_them_are_not() {
+        for home in [
+            r"\\wsl$\Ubuntu\home",
+            r"\\wsl.localhost\Ubuntu\home\u",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\u",
+        ] {
+            assert!(is_wsl_home_path(home), "{home}");
+        }
+        for other in [
+            r"\\wsl$\Ubuntu",
+            r"\\wsl$\Ubuntu\home\u\demo",
+            r"\\wsl$\Ubuntu\srv\home",
+            r"\\server\share\home",
+        ] {
+            assert!(!is_wsl_home_path(other), "{other}");
         }
     }
 

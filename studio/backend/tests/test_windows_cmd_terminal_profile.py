@@ -124,6 +124,21 @@ def test_posix_is_always_bash(monkeypatch):
     assert tools._terminal_profile() == "bash"
 
 
+@pytest.mark.parametrize(
+    "workdir", [r"\\wsl.localhost\Ubuntu\home\u\demo", r"\\?\UNC\wsl$\Ubuntu\home\u\demo"]
+)
+@pytest.mark.parametrize("profile", ["cmd_fallback", "cmd_isolated"])
+def test_cmd_never_runs_for_a_folder_it_cannot_start_in(windows, monkeypatch, profile, workdir):
+    windows(bash = None)
+    started = []
+    monkeypatch.setattr(tools, "_terminal_profile", lambda *_a: profile)
+    monkeypatch.setattr(tools, "_get_workdir", lambda _sid = None: workdir)
+    monkeypatch.setattr(tools, "_call_started", lambda *_a: started.append("call") or {})
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: started.append("process"))
+    assert tools._bash_exec("del notes.txt") == tools._CMD_SHARE_REFUSED
+    assert started == []
+
+
 def _userland(monkeypatch, tmp_path):
     bin_dir = tmp_path / "Git" / "usr" / "bin"
     bin_dir.mkdir(parents = True)

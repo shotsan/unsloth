@@ -34,6 +34,7 @@ from core.rag import account_db as rag_db
 from utils.paths import ensure_dir, rag_uploads_root
 
 from . import captioner, config, embeddings, gitignore, ingestion, job_leases, pdf_ocr, store
+from utils.native_path_leases import is_wsl_root_or_home, is_wsl_system_path
 from utils.paths.path_utils import is_appledouble_metadata
 from utils.paths.project_folder_identity import (
     project_working_folder_stable_identity,
@@ -366,6 +367,12 @@ def _is_within(root: str, path: str) -> bool:
         return False
 
 
+def _is_denied_folder(path: str) -> bool:
+    """The WSL rule stays out of is_denied_system_path: models may live in a distro's /usr or /root."""
+    from hub.storage.scan_folders import is_denied_system_path
+    return is_denied_system_path(path) or (os.name == "nt" and is_wsl_system_path(path))
+
+
 def validate_folder_path(path: str) -> str:
     """Apply the existing model scan-folder policy without persisting there."""
     account_path(path)
@@ -382,10 +389,7 @@ def validate_folder_path(path: str) -> str:
     if _paths_overlap(_path_key(normalized), _path_key(uploads_root)):
         raise ValueError("The managed RAG uploads folder cannot be linked")
 
-    from hub.storage.scan_folders import (
-        contains_sensitive_path_component,
-        is_denied_system_path,
-    )
+    from hub.storage.scan_folders import contains_sensitive_path_component
     from utils.paths.external_media import is_local_filesystem_root
 
     if not os.path.isdir(normalized):
@@ -399,9 +403,11 @@ def validate_folder_path(path: str) -> str:
             raise ValueError("The entire home folder cannot be registered")
     except RuntimeError:
         pass
+    if os.name == "nt" and is_wsl_root_or_home(normalized):
+        raise ValueError("The root or home folder of a WSL distribution cannot be registered")
     if contains_sensitive_path_component(normalized):
         raise ValueError("Credential or configuration directories are not allowed")
-    if is_denied_system_path(normalized):
+    if _is_denied_folder(normalized):
         raise ValueError("System directories are not allowed")
     return normalized
 
@@ -1226,7 +1232,7 @@ def _scan(
     excluded: set[str] | None = None,
 ) -> tuple[dict[str, dict], tuple[int, int]]:
     """Map relative path -> metadata; `report` receives counts of deliberately skipped entries."""
-    from hub.storage.scan_folders import contains_sensitive_path_component, is_denied_system_path
+    from hub.storage.scan_folders import contains_sensitive_path_component
 
     identity = _root_identity(root)
     if expected_identity is not None and identity != expected_identity:
@@ -1237,7 +1243,7 @@ def _scan(
     found: dict[str, dict] = {}
     mount_points = _mount_points()
     # Linked before its location was denied: keep scanning it, or its indexed sub-folders fail every sync.
-    root_denied = is_denied_system_path(root)
+    root_denied = _is_denied_folder(root)
     root_identities = frozenset({identity}) if identity[1] not in (None, 0) else frozenset()
     pending = [(root, frozenset({_path_key(root)}), root_identities, 0, (), None)]
     # Collect past the cap so the kept set is the sorted first FOLDER_MAX_FILES, stable across scans.
@@ -1273,7 +1279,7 @@ def _scan(
                         os.path.relpath(resolved, root)
                     ):
                         continue
-                    if not root_denied and is_denied_system_path(resolved):
+                    if not root_denied and _is_denied_folder(resolved):
                         excluded.add(rel)
                         continue
                     resolved_key = _path_key(resolved)

@@ -472,6 +472,7 @@ def _remember_native_path_for_redaction(path: str, display_label: str) -> None:
 
 _WSL_SHARE_HOSTS = frozenset({"wsl$", "wsl.localhost"})
 _WSL_VIRTUAL_FS_DIRS = frozenset({"dev", "proc", "sys"})
+_WSL_SYSTEM_DIRS = _WSL_VIRTUAL_FS_DIRS | {"boot", "etc", "root", "run", "usr"}
 
 
 def _share_after_name(text: str) -> tuple[bool, str, str, str] | None:
@@ -529,6 +530,24 @@ def _wsl_share_subpath(text: str) -> list[str] | None:
 def _is_wsl_virtual_fs(text: str) -> bool:
     subpath = _wsl_share_subpath(text)
     return bool(subpath) and subpath[0] in _WSL_VIRTUAL_FS_DIRS
+
+
+def is_wsl_root_or_home(text: str) -> bool:
+    """A distro's root, ``/home`` or ``/home/<user>``."""
+    subpath = _wsl_share_subpath(text)
+    return subpath is not None and (not subpath or (subpath[0] == "home" and len(subpath) <= 2))
+
+
+def is_wsl_system_path(text: str) -> bool:
+    """Mirrors is_wsl_sensitive_linux_path in native_path_policy.rs."""
+    top, second, *_ = [*(_wsl_share_subpath(text) or ()), "", ""]
+    if top == "var":
+        return second in ("lib", "run")
+    if top == "mnt":
+        # mnt\<letter> is a Windows drive, linkable under its own path.
+        is_drive = len(second) == 1 and second.isascii() and second.isalpha()
+        return second in ("", "wsl", "wslg") or is_drive
+    return top in _WSL_SYSTEM_DIRS
 
 
 def _reject_network_or_device_path(

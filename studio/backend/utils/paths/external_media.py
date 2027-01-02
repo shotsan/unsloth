@@ -19,11 +19,10 @@ from utils.paths.sensitive import (
 
 
 def is_local_filesystem_root(path: str, *, _pathmod = os.path) -> bool:
-    """Bare drive, volume, POSIX, or WSL distro roots; other UNC share roots are not."""
+    """Bare drive, volume or POSIX roots; UNC share roots are not."""
     # \\?\ and \\.\ volume roots count as bare roots; only their UNC form is a share.
-    normalized = path.replace("/", "\\")
-    if normalized[:4].lower() in ("\\\\?\\", "\\\\.\\"):
-        rest = normalized[4:]
+    if path[:4].lower() in ("\\\\?\\", "\\\\.\\"):
+        rest = path[4:]
         if rest[:4].lower() == "unc\\":
             path = "\\\\" + rest[4:]
         else:
@@ -32,10 +31,7 @@ def is_local_filesystem_root(path: str, *, _pathmod = os.path) -> bool:
     if _pathmod.dirname(path) != path:
         return False
     drive, _ = _pathmod.splitdrive(path)
-    if drive[:2] not in ("\\\\", "//"):
-        return True
-    server = drive[2:].replace("/", "\\").split("\\", 1)[0].lower()
-    return server in ("wsl$", "wsl.localhost")
+    return drive[:2] not in ("\\\\", "//")
 
 
 def _is_linux_media_mount_path(

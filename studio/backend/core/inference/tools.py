@@ -28326,6 +28326,12 @@ _CMD_KEYPRESS_REFUSED = (
     "get (more pauses between files; con reads the keyboard), so it would hang until the timeout. "
     "Print files with type, e.g. type a.txt b.txt, or run more on one file at a time."
 )
+# cmd cannot start in a UNC folder: it falls back to the Windows folder and runs the command there.
+_CMD_SHARE_REFUSED = (
+    "Execution error: the Terminal runs cmd, which cannot run in this folder because it is in WSL or "
+    "on a network share. Nothing was run. Use the edit_file tool for edits and the python tool for "
+    "everything else."
+)
 
 
 def _bash_exec(
@@ -28343,6 +28349,7 @@ def _bash_exec(
     task = None,
 ) -> str:
     from storage.studio_db import ProjectWorkspaceUnavailableError
+    from utils.paths.path_utils import is_network_or_device_path
 
     if not command or not command.strip():
         return "No command provided."
@@ -28453,6 +28460,8 @@ def _bash_exec(
             ProjectWorkspaceUnavailableError,
         ) as exc:
             return _truncate(f"Execution error: {exc}")
+        if profile in _CMD_PROFILES and is_network_or_device_path(workdir):
+            return _CMD_SHARE_REFUSED
         spill_scope = _spill_scope(session_id, thread_id)
         spill_dir = workdir if session_id else None
         refusal = add_what_code_imports(command, workdir, cancel_event)

@@ -1436,6 +1436,51 @@ def test_validate_folder_rejects_symlink_root(rag_home):
         folder_sync.validate_folder_path(str(alias))
 
 
+@pytest.mark.parametrize(
+    ("path", "error"),
+    [
+        (r"\\wsl.localhost\Ubuntu\home\u\demo", None),
+        (r"\\?\UNC\wsl.localhost\Ubuntu\home\u\demo", None),
+        (r"\\wsl$\Ubuntu\mnt\data\demo", None),
+        ("\\\\wsl$\\Ubuntu\\", "root or home"),
+        (r"\\wsl$\Ubuntu\home", "root or home"),
+        (r"\\?\UNC\wsl.localhost\Ubuntu\home\u", "root or home"),
+        (r"\\wsl$\Ubuntu\root\demo", "System directories"),
+        (r"\\wsl$\Ubuntu\usr\share", "System directories"),
+        (r"\\wsl$\Ubuntu\var\lib\apt", "System directories"),
+        (r"\\wsl$\Ubuntu\mnt\c\work", "System directories"),
+    ],
+)
+def test_validate_folder_applies_the_linux_rules_inside_a_wsl_share(
+    rag_home, monkeypatch, path, error
+):
+    import ntpath
+    import stat
+
+    windows_path = SimpleNamespace(
+        **{
+            **vars(ntpath),
+            "realpath": ntpath.normpath,
+            "abspath": ntpath.normpath,
+            "expanduser": lambda value: value,
+            "isdir": lambda _path: True,
+        }
+    )
+    windows_os = {
+        **vars(os),
+        "name": "nt",
+        "path": windows_path,
+        "lstat": lambda _path: SimpleNamespace(st_mode = stat.S_IFDIR | 0o755),
+        "access": lambda _path, _mode: True,
+    }
+    monkeypatch.setattr(folder_sync, "os", SimpleNamespace(**windows_os))
+    if error is None:
+        assert folder_sync.validate_folder_path(path) == ntpath.normpath(path)
+        return
+    with pytest.raises(ValueError, match = error):
+        folder_sync.validate_folder_path(path)
+
+
 def test_snapshot_copy_is_bounded_to_the_validated_size():
     target = io.BytesIO()
     with pytest.raises(RuntimeError, match = "changed while it was copied"):
