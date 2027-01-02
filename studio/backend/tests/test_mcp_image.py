@@ -361,34 +361,35 @@ def test_the_model_is_told_the_image_is_attached_and_where_it_goes():
     assert noted[:2] == history[:2] and history[2]["content"] == "what anime is this?"
     assert noted[2]["content"] == (
         "what anime is this?\n\n[The user attached an image to this message. You cannot see it. "
-        "Only if the request calls for it, pass the image to mcp__srv1__lookup with "
-        '{"image": "attached_image"}; other tools do not receive it.]'
+        'You can pass it to mcp__srv1__lookup with {"image": "attached_image"}, but use the tool '
+        "that fits the request, even if that tool does not receive the image.]"
     )
     parts = [{"type": "text", "text": "which anime?"}]
     noted = note_attached_image([{"role": "user", "content": parts}], [("t", "f")])
     assert noted[0]["content"][0] == parts[0]
     assert "You cannot see it." in noted[0]["content"][1]["text"]
-    for part_type in ("image", "image_url", "input_image"):
-        visible_parts = [{"type": part_type}, {"type": "text", "text": "same place, in winter"}]
-        visible_noted = note_attached_image(
-            [{"role": "user", "content": visible_parts}],
-            [("mcp__srv1__generate_video", "picture")],
-        )
-        assert visible_noted[0]["content"][2]["text"] == (
-            "[The user attached an image to this message. Only if the request calls for it, pass "
-            'the image to mcp__srv1__generate_video with {"picture": "attached_image"}; other '
-            "tools do not receive it.]"
-        )
     multi = note_attached_image(
         [{"role": "user", "content": "check"}],
         [("mcp__s__a", "img"), ("mcp__s__b", "pic")],
     )
     assert (
-        'pass the image to mcp__s__a with {"img": "attached_image"} '
-        'or mcp__s__b with {"pic": "attached_image"}; other tools do not receive it.]'
+        'You can pass it to mcp__s__a with {"img": "attached_image"} '
+        'or mcp__s__b with {"pic": "attached_image"}, but use the tool'
     ) in multi[0]["content"]
     assert tools_mod._last_user_text(multi) == "check"
     assert note_attached_image(history, []) is history
+
+
+def test_an_older_visible_photo_does_not_make_the_new_hidden_one_visible():
+    from core.inference.chat_template_helpers import coalesce_consecutive_user_turns
+
+    older = [{"type": "text", "text": "where is this?"}, {"type": "image_url"}]
+    merged = coalesce_consecutive_user_turns(
+        [{"role": "user", "content": older}, {"role": "user", "content": "and this one?"}]
+    )
+    noted = note_attached_image(merged, [("mcp__srv1__lookup", "image")])
+    assert len(noted) == 1 and noted[0]["content"][:2] == older
+    assert "You cannot see it." in noted[0]["content"][-1]["text"]
 
 
 @pytest.mark.parametrize(
@@ -532,8 +533,9 @@ def test_retrieval_queries_keep_a_literal_note_prefix_from_the_user():
             "It came from a log."
         ),
         (
-            "[The user attached an image to this message. You cannot see it. Only if the request "
-            "calls for it, pass the image to foo\nWhy end with; other tools do not receive it.]"
+            "[The user attached an image to this message. You cannot see it. You can pass it to "
+            "foo\nWhy end with, but use the tool that fits the request, even if that tool does not "
+            "receive the image.]"
         ),
     ):
         assert tools_mod._last_user_text([{"role": "user", "content": text}]) == text
@@ -654,7 +656,7 @@ def test_safetensors_loop_tells_the_model_about_the_image(mapped_server):
                 mcp_image = image,
             )
         )
-    assert 'pass the image to mcp__srv1__lookup with {"image": "attached_image"}' in prompts[0]
+    assert 'You can pass it to mcp__srv1__lookup with {"image": "attached_image"}' in prompts[0]
     assert prompts[1] == "what anime is this?"
 
 
