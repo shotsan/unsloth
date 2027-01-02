@@ -5,6 +5,10 @@ import os
 import sys
 
 import pytest
+import torch
+
+if tuple(int(x) for x in torch.__version__.split(".")[:2]) < (2, 10):
+    pytest.skip("pipeline parallel needs torch >= 2.10", allow_module_level = True)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pp_gloo_train import MOE, checkpoint, close, merged, same_logs, same_training, train  # noqa: E402
@@ -27,6 +31,7 @@ _SFT = {
     "full": {"full": True},
     "unsloth_gc": {"gc": "unsloth"},
     "packed": {"args": {"packing": True}},
+    "padded": {"args": {"padding_free": False}},
     "padding_free": {"args": {"padding_free": True}},
 }
 
@@ -38,6 +43,9 @@ _SFT = {
         ("llama", "qlora"),
         ("llama", "packed"),
         ("gemma3_text", "lora"),
+        ("gemma3_text", "padded"),
+        ("gemma3_text", "packed"),
+        ("gemma3_text", "qlora"),
         ("gemma3_text", "full"),
     ],
 )
@@ -47,6 +55,8 @@ def test_cp_x_pp_sft_matches_one_process(mode, family, tmp_path):
     wide = {"hidden_size": 128, "head_dim": 32} if kind.get("four") else {}
     if family == "llama":
         wide.pop("head_dim", None)
+    if family == "gemma3_text":  # both kinds in each stage
+        wide["layer_types"] = ["sliding_attention", "full_attention"] * 2
     checkpoint(family, str(tmp_path / "model"), **wide)
     path = str(tmp_path / "model")
     kw = dict(trainer = "sft", eval = True, save = True, **kind)
@@ -165,12 +175,11 @@ def test_cp_x_pp_resumes_a_checkpoint(trainer, tmp_path):
 
 def test_cp_x_pp_refuses_what_cp_refuses(tmp_path):
     pytest.importorskip("trl")
-    pytest.importorskip("bitsandbytes")
     path = str(tmp_path / "model")
-    checkpoint("gemma3_text", path, hidden_size = 128, head_dim = 32)
+    checkpoint("gemma3_text", path, attention_dropout = 0.1)
     for layout, world in (("cp=2", 2), ("pp=2,cp=2", 4)):
-        with pytest.raises(AssertionError, match = "does not support sliding_attention layers"):
-            train(str(tmp_path), f"refused{world}", path, layout, world, trainer = "sft", four = True)
+        with pytest.raises(AssertionError, match = "does not support attention dropout"):
+            train(str(tmp_path), f"refused{world}", path, layout, world, trainer = "sft")
 
 
 @pytest.mark.parametrize(

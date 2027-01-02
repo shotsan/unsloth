@@ -499,6 +499,19 @@ def _recompute_runs_stock(layer, forward):
 # Layer -> weak reference to its last forward; as a layer attribute it would break pickling.
 _PENDING_FORWARD = weakref.WeakKeyDictionary()
 _SECOND_FORWARD = "_unsloth_second_forward"
+_SAVED_AT_BACKWARD = "_unsloth_saved_at_backward"
+
+
+def _saved_tensors(call):
+    return sum(holder() is not None for holder in call.weak_holders)
+
+
+def _awaits_backward(call):
+    needed = call.__dict__.get(_SAVED_AT_BACKWARD)
+    if needed is None:
+        needed = len(call.weak_holders) if any(call.is_recomputed.values()) else 1
+    # retain_graph keeps all that the backward found; a traceback can keep a few.
+    return _saved_tensors(call) >= needed
 
 
 def _second_forward_runs_stock(layer):
@@ -506,10 +519,14 @@ def _second_forward_runs_stock(layer):
     call, recompute = _checkpoint_call()
     if call is None:
         return False
-    if not recompute and _SECOND_FORWARD not in call.__dict__:
+    if recompute:
+        call.__dict__[_SAVED_AT_BACKWARD] = _saved_tensors(call)
+    elif _SECOND_FORWARD not in call.__dict__:
         pending = _PENDING_FORWARD.get(layer)
         pending = pending() if pending is not None else None
-        call.__dict__[_SECOND_FORWARD] = pending is not None and pending is not call
+        call.__dict__[_SECOND_FORWARD] = (
+            pending is not None and pending is not call and _awaits_backward(pending)
+        )
         if not call.__dict__[_SECOND_FORWARD]:
             _PENDING_FORWARD[layer] = weakref.ref(call)
         else:
@@ -1442,7 +1459,6 @@ def bucket_training_inputs(
             return inputs
         batch, length = ids.shape
         target = graph_bucket_length(length)
-        # The fast forward truncates input_ids past max_seq_length but not labels; packed rows are exempt.
         limit = None if packed else getattr(model, "max_seq_length", None)
         if target <= length or (isinstance(limit, int) and 0 < limit < target):
             BUCKET_STATS["kept"] += 1
@@ -1537,10 +1553,71 @@ def _added_label(trainer, batch):
     return index
 
 
+# A (0, width) tensor: Accelerate accepts it where batches are joined.
+NOISE_WIDTH_KEY = "_unsloth_width_before_graphs"
+
+
+def _noise_counts_our_padding(trainer):
+    """NEFTune divides its noise by the width of a batch. True where the width before padding cannot reach the step."""
+    from ..trainer import _dispatches_batches, _is_streaming_dataset
+
+    args = trainer.args
+    if getattr(args, "torch_compile", False):
+        return True  # one more compile per noise level
+    if getattr(trainer, "_unsloth_pipeline_parallel", None) is not None:
+        return True
+    # Rank 0 joins the batches of all ranks there, each of another width.
+    return getattr(args, "world_size", 1) > 1 and (
+        _dispatches_batches(args) or _is_streaming_dataset(getattr(trainer, "train_dataset", None))
+    )
+
+
+def _with_noise_of_rows(training_step):
+    @functools.wraps(training_step)
+    def step(self, model, inputs, *args, **kwargs):
+        before = inputs.pop(NOISE_WIDTH_KEY, None) if isinstance(inputs, dict) else None
+        embeddings = None if before is None else self.model.get_input_embeddings()
+        alpha = getattr(embeddings, "neftune_noise_alpha", None)
+        if alpha is None:
+            return training_step(self, model, inputs, *args, **kwargs)
+        embeddings.neftune_noise_alpha = alpha * math.sqrt(
+            inputs["input_ids"].shape[1] / before.shape[1]
+        )
+        try:
+            return training_step(self, model, inputs, *args, **kwargs)
+        finally:
+            embeddings.neftune_noise_alpha = alpha
+
+    step._unsloth_keeps_noise = True
+    return step
+
+
+def _keep_noise_of_rows(trainer):
+    """Graph padding must not weaken the NEFTune noise of a training step."""
+    owner = next(c for c in type(trainer).__mro__ if "training_step" in vars(c))
+    if not getattr(owner.training_step, "_unsloth_keeps_noise", False):
+        owner.training_step = _with_noise_of_rows(owner.training_step)
+    # One set on the trainer before now (run_report, tp_native) still calls the method as it was. Later ones call
+    # this one, and auto_fit._drop_previous must find its own on top.
+    own = vars(trainer).get("training_step")
+    if own is not None and not vars(trainer).get("_unsloth_noise_kept"):
+        step = _with_noise_of_rows(lambda self, *args, **kwargs: own(*args, **kwargs))
+        trainer.training_step = types.MethodType(step, trainer)
+    trainer._unsloth_noise_kept = True
+
+
+def _adds_noise_now(trainer):
+    """Only inside train(): Unsloth's trainers set alpha at init, and the hook handle outlives the hook."""
+    return hasattr(trainer, "neftune_hook_handle") and (
+        getattr(trainer.model.get_input_embeddings(), "neftune_noise_alpha", None) is not None
+    )
+
+
 class _BucketCollator:
     """Pads nothing in DataLoader workers, which hold a stale copy of the graph state."""
 
     _unsloth_bucket_collator = True
+    _noise = False
 
     def __init__(self, inner, trainer):
         self.inner = inner
@@ -1563,7 +1640,7 @@ class _BucketCollator:
         if ignore_index is None:
             BUCKET_STATS["kept"] += 1
             return batch
-        return bucket_training_inputs(
+        padded = bucket_training_inputs(
             getattr(trainer, "model", None),
             batch,
             training = True,
@@ -1572,6 +1649,16 @@ class _BucketCollator:
             is True,
             ignore_index = ignore_index,
         )
+        # Packed rows carry their lengths, which packing._raise_packed_neftune_alpha reads.
+        if (
+            self._noise
+            and padded is not batch
+            and padded.get("packed_seq_lengths") is None
+            and _adds_noise_now(trainer)
+        ):
+            ids = batch["input_ids"]
+            padded[NOISE_WIDTH_KEY] = ids.new_empty((0, ids.shape[1]))
+        return padded
 
     def __getattr__(self, name):
         if name in ("inner", "_trainer"):
@@ -1587,6 +1674,7 @@ def install_bucket_collator(trainer):
         _auto_new_run()
         collator = getattr(trainer, "data_collator", None)
         args = getattr(trainer, "args", None)
+        noise = bool(getattr(args, "neftune_noise_alpha", None))
         if (
             _BUCKETS_PER_OCTAVE <= 0
             or _CUDAGRAPH_MODE == "off"
@@ -1597,9 +1685,15 @@ def install_bucket_collator(trainer):
             # Stages that take a batch apart pad the rows that they make (pipeline_row_length).
             or getattr(trainer, "_unsloth_pipeline_parallel", None) is not None
             and not getattr(trainer, "_unsloth_stages_share_batch", False)
+            or noise
+            and _noise_counts_our_padding(trainer)
         ):
             return False
-        trainer.data_collator = _BucketCollator(collator, trainer)
+        bucketed = _BucketCollator(collator, trainer)
+        if noise:
+            _keep_noise_of_rows(trainer)
+            bucketed._noise = True
+        trainer.data_collator = bucketed
         trainer._unsloth_batches_bucketed = True
         return True
     except Exception:
@@ -8124,6 +8218,7 @@ def _wrap(
         packed = getattr(packed_module, "IN_COMPILED_BLOCK", _NO_PACKED)
         packed_previous = packed[0]
         packed[0] = True
+        hooks = _take_idle_hooks_out(self)
         try:
             if (
                 takes_kwargs
@@ -8269,6 +8364,7 @@ def _wrap(
                     return _measure_saved(self, hidden_states, call)
                 return fast(self, kwargs)(self, hidden_states, *args, **kwargs)
         finally:
+            _put_idle_hooks_back(hooks)
             inline_flag[0] = previous
             _IN_BLOCK[0] = _OFF
             _IN_COMPILED_REGION[0] = False
@@ -9193,6 +9289,73 @@ def _hooks_leave_packed_numbers(layers):
                 hook.skip_keys = keys + missing
 
 
+def _skipped_keys(hook):
+    keys = hook.skip_keys
+    return {keys} if isinstance(keys, str) else set(keys or ())
+
+
+def _note_idle_hooks(layers):
+    from packaging.version import Version
+
+    # Older Dynamo guards on the identity of every hooked forward: each layer of a split model compiles its own graph.
+    old = Version(torch.__version__.split("+")[0]) < Version("2.14")
+    for layer in layers:
+        layer.__dict__.pop("_unsloth_idle_hooks", None)
+        outer = layer.__dict__.get("_hf_hook")
+        if not old or type(outer).__name__ != "AlignDevicesHook":
+            continue
+        inner = [
+            (module, module.__dict__["_hf_hook"])
+            for module in layer.modules()
+            if module is not layer and "_hf_hook" in module.__dict__
+        ]
+        device = outer.execution_device
+        # Unsloth shares the model's rotary module, which sits on the last card, with every attention.
+        rotary = getattr(getattr(layer, "self_attn", None), "rotary_emb", None)
+        # Any other part on another card hands its own parts inputs they still have to move.
+        if any(
+            getattr(hook, "execution_device", None) != device and module is not rotary
+            for module, hook in inner
+        ):
+            continue
+        idle = [
+            (module, hook)
+            for module, hook in inner
+            if type(hook).__name__ == "AlignDevicesHook"
+            and hook.execution_device == device
+            and not (hook.offload or hook.io_same_device or hook.no_grad)
+            and _skipped_keys(outer) <= _skipped_keys(hook)
+        ]
+        if idle:
+            layer.__dict__["_unsloth_idle_hooks"] = idle
+
+
+_HOOK_SLOTS = ("forward", "_old_forward", "_hf_hook")
+
+
+def _take_idle_hooks_out(layer):
+    taken = []
+    for module, hook in layer.__dict__.get("_unsloth_idle_hooks", ()):
+        slots = module.__dict__
+        plain = slots.get("_old_forward")
+        if (
+            slots.get("_hf_hook") is not hook
+            or type(slots.get("forward")) is not functools.partial
+            or plain is None
+        ):
+            continue
+        # Pop all three together: PEFT adds LoRA first only if the base has no hook or a whole one.
+        taken.append((slots, {name: slots.pop(name) for name in _HOOK_SLOTS}))
+        if getattr(plain, "__func__", None) is not type(module).forward:
+            slots["forward"] = plain
+    return taken
+
+
+def _put_idle_hooks_back(taken):
+    for slots, hooked in taken:
+        slots.update(hooked)
+
+
 def disable_block_compile(model):
     """Run every wrapped block of `model` eager; returns how many were switched."""
     count = 0
@@ -9359,6 +9522,7 @@ def patch_block_compile(model):
         if nf4 is not None:
             _rebind_hooked_instances(model, nf4, before)
     _hooks_leave_packed_numbers(compiled_layers)
+    _note_idle_hooks(compiled_layers)
     kinds, mixes = {}, {}
     for layer in compiled_layers:
         kinds.setdefault(type(layer), set()).add(_layer_kind(layer))

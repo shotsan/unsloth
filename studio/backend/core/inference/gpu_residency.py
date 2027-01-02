@@ -959,6 +959,7 @@ def _image_need(request: Any, gpu_ordinal: Optional[int]) -> Optional[tuple]:
         load_blocker = blocker,
         allow_oversized = bool(getattr(request, "allow_oversized_load", False)),
         allow_network = False,
+        local_only = bool(getattr(request, "local_files_only", False)),
         gpu_ordinal = gpu_ordinal,
         memory_picked = memory_is_picked(request),
     )
@@ -2286,10 +2287,12 @@ def free_for(
     media_only: bool = False,
 ) -> list[str]:
     from utils.account_context import current_account_id
+
     acting = current_account_id()
+    arb.wait_for_late_release()
     with arb._lock:
         arb._sync_from_view()
-        return _free_steps(
+        freed = _free_steps(
             owner,
             gpu_ids,
             reason,
@@ -2299,6 +2302,9 @@ def free_for(
             acting = acting,
             media_only = media_only,
         )
+    if freed:
+        arb.wait_for_late_release()
+    return freed
 
 
 def _claim_holds_anything(name: str) -> bool:

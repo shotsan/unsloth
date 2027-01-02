@@ -288,18 +288,49 @@ export function sortConnectedRows<T extends PickerRow>(
 const norm = (value: string | null | undefined): string =>
   (value ?? "").trim().toLowerCase();
 
+const WINDOWS_PATH_LIKE = /^(?:[a-zA-Z]:[\\/]|\\\\|\/\/[^/\\]+[\\/][^/\\]+)/;
+
+export function normalizePathId(value: string | null | undefined): string {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (
+    WINDOWS_PATH_LIKE.test(trimmed) ||
+    (!trimmed.startsWith("/") && trimmed.includes("\\"))
+  ) {
+    const slashed = trimmed.replaceAll("\\", "/");
+    const withoutTrailing =
+      slashed.length > 1 && !/^[a-zA-Z]:\/$/.test(slashed)
+        ? slashed.replace(/\/+$/, "")
+        : slashed;
+    return withoutTrailing.toLowerCase();
+  }
+  if (trimmed.startsWith("/")) {
+    return /^\/+$/.test(trimmed) ? trimmed : trimmed.replace(/\/+$/, "");
+  }
+  return trimmed.toLowerCase();
+}
+
+export function nameLooksGguf(
+  name: string,
+  localSource: string | undefined,
+): boolean {
+  return localSource !== "hf_cache" && /gguf/i.test(name);
+}
+
 export function rowMatchesCheckpoint(
   row: Pick<PickerRow, "id" | "aliases">,
   checkpoint: string | null | undefined,
 ): boolean {
-  const target = norm(checkpoint);
+  const target = normalizePathId(checkpoint);
   if (!target) {
     return false;
   }
-  if (norm(row.id) === target) {
+  if (normalizePathId(row.id) === target) {
     return true;
   }
-  return (row.aliases ?? []).some((alias) => norm(alias) === target);
+  return (row.aliases ?? []).some((alias) => normalizePathId(alias) === target);
 }
 
 export function findChosenRow<T extends PickerRow>(
@@ -335,10 +366,10 @@ export function filterRows<T extends PickerRow>(
   const seen = new Set<string>();
   const inTab = rows.filter((row) => {
     if (tab === FAVORITES_TAB) {
-      if (!isFavorite(row) || seen.has(norm(row.id))) {
+      if (!isFavorite(row) || seen.has(normalizePathId(row.id))) {
         return false;
       }
-      seen.add(norm(row.id));
+      seen.add(normalizePathId(row.id));
       return true;
     }
     return row.tab === tab || row.groups?.includes(tab) === true;
@@ -356,7 +387,7 @@ export function dedupeRows<T extends PickerRow>(rows: readonly T[]): T[] {
   const seen = new Set<string>();
   const out: T[] = [];
   for (const row of rows) {
-    const key = norm(row.id);
+    const key = normalizePathId(row.id);
     if (seen.has(key)) {
       continue;
     }
@@ -364,6 +395,112 @@ export function dedupeRows<T extends PickerRow>(rows: readonly T[]): T[] {
     out.push(row);
   }
   return out;
+}
+
+function normalizeDedupFormat(
+  format: string | null | undefined,
+  fallback: string,
+): string {
+  const raw = norm(format);
+  if (!raw || raw === "unknown") {
+    return fallback;
+  }
+  if (raw === "safetensors" || raw === "checkpoint") {
+    return "checkpoint";
+  }
+  return raw;
+}
+
+function pathMatchesCacheRepo(
+  localId: string | null | undefined,
+  repoLoadId: string | null | undefined,
+  repoCachePath: string | null | undefined,
+): boolean {
+  const target = normalizePathId(localId);
+  if (!target) {
+    return false;
+  }
+  const load = normalizePathId(repoLoadId);
+  if (load && target === load) {
+    return true;
+  }
+  const cache = normalizePathId(repoCachePath);
+  if (!cache) {
+    return false;
+  }
+  const prefix = cache.endsWith("/") ? cache : `${cache}/`;
+  return target === cache || target.startsWith(prefix);
+}
+
+/** GGUF and precision-folder repos report no variants, so only the same path proves a cached row offers this snapshot. */
+export function isShadowedByActiveCacheRow(
+  lora: {
+    id?: string;
+    localSource?: string;
+    modelId?: string;
+    modelFormat?: string;
+    formatVariant?: string;
+    requiresVariant?: boolean;
+    isGguf?: boolean;
+    isDirectGguf?: boolean;
+  },
+  cachedGguf: readonly {
+    repo_id: string;
+    load_id?: string | null;
+    cache_path?: string | null;
+    partial?: boolean;
+    format_variant?: string | null;
+  }[],
+  cachedModels: readonly {
+    repo_id: string;
+    load_id?: string | null;
+    cache_path?: string | null;
+    partial?: boolean;
+    model_format?: string | null;
+    format_variant?: string | null;
+    capabilities?: { requires_variant?: boolean } | null;
+  }[],
+): boolean {
+  if (lora.localSource !== "hf_cache") {
+    return false;
+  }
+  const repoId = norm(lora.modelId);
+  if (!repoId) {
+    return false;
+  }
+  const format = normalizeDedupFormat(
+    lora.modelFormat,
+    lora.isGguf || lora.isDirectGguf ? "gguf" : "checkpoint",
+  );
+  const variant = norm(lora.formatVariant);
+
+  for (const repo of cachedGguf) {
+    if (
+      repo.partial === false &&
+      norm(repo.repo_id) === repoId &&
+      format === "gguf" &&
+      norm(repo.format_variant) === variant &&
+      pathMatchesCacheRepo(lora.id, repo.load_id, repo.cache_path)
+    ) {
+      return true;
+    }
+  }
+  for (const repo of cachedModels) {
+    const requiresVariant =
+      repo.capabilities?.requires_variant === true ||
+      lora.requiresVariant === true;
+    if (
+      repo.partial === false &&
+      norm(repo.repo_id) === repoId &&
+      normalizeDedupFormat(repo.model_format, "checkpoint") === format &&
+      norm(repo.format_variant) === variant &&
+      (!requiresVariant ||
+        pathMatchesCacheRepo(lora.id, repo.load_id, repo.cache_path))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** One row per pinned quant; a pinned repo's own row also stands for its only quant on disk. */
@@ -459,6 +596,22 @@ export interface QuantChoice {
   quant: string;
   downloaded?: boolean;
   partial?: boolean;
+  legacy_quant?: string | null;
+}
+
+/** The build a saved quant names. One on disk that had this name when it was saved comes before a download. */
+export function findSavedQuant<T extends QuantChoice>(
+  variants: readonly T[],
+  saved: string | null | undefined,
+): T | undefined {
+  const want = norm(saved);
+  if (!want) {
+    return undefined;
+  }
+  const named = variants.find((v) => norm(v.quant) === want);
+  return named && named.downloaded !== false
+    ? named
+    : (variants.find((v) => norm(v.legacy_quant) === want) ?? named);
 }
 
 export function downloadedQuants<T extends QuantChoice>(
@@ -488,7 +641,7 @@ export function soleOnDiskVariant<T extends QuantChoice>(
   favoriteQuant: string | null | undefined,
 ): T | undefined {
   if (favoriteQuant) {
-    return onDisk.find((v) => norm(v.quant) === norm(favoriteQuant));
+    return findSavedQuant(onDisk, favoriteQuant);
   }
   return onDisk.length === 1 ? onDisk[0] : undefined;
 }
@@ -703,7 +856,9 @@ export function ejectTargetId(
   if (row.id !== chosenId) {
     return row.loadedId ?? row.id;
   }
-  return row.loadedCopies?.every((c) => norm(c.id) !== norm(checkpoint))
+  return row.loadedCopies?.every(
+    (c) => normalizePathId(c.id) !== normalizePathId(checkpoint),
+  )
     ? row.loadedId
     : undefined;
 }

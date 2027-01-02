@@ -126,6 +126,8 @@ import { savedBranchHead } from "../utils/branch-head";
 import { orderByParentChain } from "../utils/message-order";
 import { liveThreadBranch } from "../utils/live-thread-head";
 import { unwrapPastedTextContent } from "../utils/pasted-text.ts";
+import { trainingToolPart } from "../utils/training-tool-part";
+import { unfinishedAnswersNote, withoutUnfinishedAnswers } from "../utils/unfinished-answers";
 import {
   CONVERSATION_MARKDOWN_MIME_TYPE,
   buildConversationMarkdown,
@@ -288,6 +290,8 @@ async function loadConversationMessages(
     liveBranch?: string[] | null;
     /** Training formats: a chat template must see user and assistant turns alternate. */
     alternating?: boolean;
+    /** Training formats: drops unfinished answers and adds up how many. */
+    leftOut?: LeftOut;
   } = {},
 ) {
   const {
@@ -297,6 +301,7 @@ async function loadConversationMessages(
     stored,
     liveBranch = stored ? stored.liveBranch : liveThreadBranch(threadId),
     alternating = false,
+    leftOut,
   } = options;
   const [raw, instructions] = stored
     ? [stored.raw, stored.instructions]
@@ -310,15 +315,24 @@ async function loadConversationMessages(
   }
   // preserve DB order for legacy flat threads because parent-chain traversal would reverse it
   const hasParentIds = raw.some((m) => (m as { parentId?: unknown }).parentId != null);
-  const ordered = hasParentIds
+  let ordered = hasParentIds
     ? (orderByParentChain(raw, {
         includeSiblings,
         headId: branchHeadId(threadId, liveBranch, raw),
       }) as typeof raw)
     : raw;
+  if (leftOut) {
+    const { messages, unfinished } = withoutUnfinishedAnswers(ordered);
+    leftOut.unfinished += unfinished;
+    // Instructions alone are no conversation.
+    if (unfinished > 0 && !messages.some((m) => m.role === "assistant")) return [];
+    ordered = messages;
+  }
   // A character chat never sent the chat's instructions: its prompt was built from the cards.
   return characterChatTranscript(ordered, alternating) ?? [...instructions, ...ordered];
 }
+
+type LeftOut = { unfinished: number };
 
 type StoredChat = {
   raw: MessageRecord[];
@@ -468,10 +482,13 @@ type OAIToolCall = {
 
 type OAIMessage =
   | { role: "user" | "system"; content: string | OAIContentPart[] }
-  | { role: "assistant"; content: string | null; tool_calls?: OAIToolCall[] }
+  | { role: "assistant"; content: string | null; reasoning_content?: string; tool_calls?: OAIToolCall[] }
   | { role: "tool"; tool_call_id: string; name: string; content: string };
 
-function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: unknown }): OAIMessage[] {
+function messageToOpenAI(
+  msg: { role: unknown; content: unknown; attachments?: unknown },
+  { reasoningField = false }: { reasoningField?: boolean } = {},
+): OAIMessage[] {
   const role = (msg.role as string) ?? "user";
   const blocks = Array.isArray(msg.content) ? msg.content : [];
   const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
@@ -492,6 +509,7 @@ function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: u
   if (role === "assistant") {
     const out: OAIMessage[] = [];
     let textParts: string[] = [];
+    let reasoning: string[] = [];
     let toolCalls: OAIToolCall[] = [];
     let toolResults: OAIMessage[] = [];
     let callCount = 0;
@@ -499,13 +517,15 @@ function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: u
 
     const flush = () => {
       const content = textParts.join("\n\n") || null;
+      const thought = reasoning.length > 0 ? { reasoning_content: reasoning.join("\n\n") } : {};
       out.push(
         toolCalls.length > 0
-          ? { role: "assistant", content, tool_calls: toolCalls }
-          : { role: "assistant", content: content ?? "" },
+          ? { role: "assistant", content, ...thought, tool_calls: toolCalls }
+          : { role: "assistant", content: content ?? "", ...thought },
         ...toolResults,
       );
       textParts = [];
+      reasoning = [];
       toolCalls = [];
       toolResults = [];
       roundId = null;
@@ -522,15 +542,23 @@ function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: u
         pushText(p.text);
       } else if (p.type === "reasoning" || p.type === "thinking") {
         const t = typeof p.thinking === "string" ? p.thinking : typeof p.text === "string" ? p.text : "";
-        if (t) pushText(`<thinking>\n${t}\n</thinking>`);
+        if (!reasoningField) {
+          if (t) pushText(`<thinking>\n${t}\n</thinking>`);
+        } else if (t.trim()) {
+          // Reasoning after a tool result belongs to the next turn.
+          if (toolResults.length > 0) flush();
+          reasoning.push(t);
+        }
       } else if (p.type === "image" && typeof p.image === "string" && p.image) {
-        pushText("[image attachment]");
+        if (!reasoningField) pushText("[image attachment]");
       } else if (p.type === "tool-call") {
         const callRoundId = codexLocalToolRoundId(p.provenance);
         // A completed local call with no round (a forced recall) is its own exchange, as in the chat adapter.
+        // Training takes every call with no round so: batched, the second would not see the first's result.
         const ownPair =
           callRoundId === null &&
-          (p.provenance as { source?: unknown } | undefined)?.source === "local" &&
+          (reasoningField ||
+            (p.provenance as { source?: unknown } | undefined)?.source === "local") &&
           p.result !== undefined &&
           p.result !== null;
         if (toolCalls.length > 0 && (ownPair || startsNewCodexToolRound(roundId, callRoundId))) flush();
@@ -553,7 +581,7 @@ function messageToOpenAI(msg: { role: unknown; content: unknown; attachments?: u
       }
     }
 
-    if (out.length === 0 || textParts.length > 0 || toolCalls.length > 0) flush();
+    if (out.length === 0 || textParts.length > 0 || reasoning.length > 0 || toolCalls.length > 0) flush();
     return out;
   }
 
@@ -918,22 +946,40 @@ async function buildThreadContent(
   threadId: string,
   format: ConvExportFormat,
   stored?: StoredChat,
+  leftOut?: LeftOut,
 ): Promise<string | null> {
   if (format === "markdown") return storedChatMarkdown(threadId, stored);
-  const messages = await loadMessagesForFormat(threadId, format, { stored });
+  const messages = await loadMessagesForFormat(threadId, format, { stored, leftOut });
   return messages && messagesAsFormat(messages, format);
 }
 
 const loadMessagesForFormat = (
   threadId: string,
   format: ConvExportFormat,
-  from: { stored?: StoredChat; liveBranch?: string[] | null },
+  {
+    leftOut = { unfinished: 0 },
+    ...from
+  }: { stored?: StoredChat; liveBranch?: string[] | null; leftOut?: LeftOut },
 ) =>
   loadConversationMessages(threadId, {
     ...from,
+    // Every other format is a copy of the chat and keeps all of it.
+    ...(format === "jsonl-raw" || format === "sharegpt" ? { leftOut } : {}),
     includeSiblings: exportFormatIncludesSiblings(format),
     alternating: format !== "csv",
   });
+
+function notifyNothingToExport({ unfinished }: LeftOut): void {
+  toast.info(
+    unfinished > 0
+      ? `No finished answers to export (${unfinishedAnswersNote(unfinished)}).`
+      : "No exportable content.",
+  );
+}
+
+export function notifyUnfinishedLeftOut({ unfinished }: LeftOut): void {
+  if (unfinished > 0) toast.info(`${unfinishedAnswersNote(unfinished)} of the training data.`);
+}
 
 function messagesAsFormat(
   messages: MessageRecord[],
@@ -968,16 +1014,18 @@ async function exportConversation(
   format: ConvExportFormat,
   liveBranch?: string[] | null,
 ): Promise<void> {
-  const messages = await loadMessagesForFormat(threadId, format, { liveBranch });
+  const leftOut: LeftOut = { unfinished: 0 };
+  const messages = await loadMessagesForFormat(threadId, format, { liveBranch, leftOut });
   if (!messages) return;
   const content = messagesAsFormat(messages, format);
-  if (!content) { toast.info("No exportable content."); return; }
+  if (!content) { notifyNothingToExport(leftOut); return; }
   const header = csvHeader(format);
   await downloadBlob(
     header ? csvDocument([header, content]) : ndjsonBody([content]),
     `${await conversationBasename(threadId)}${format === "jsonl-messages" ? " messages" : ""}.${exportExt(format)}`,
     exportMime(format),
   );
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 function csvMessageRows(messages: MessageRecord[]): string[] {
@@ -1087,15 +1135,16 @@ export async function exportBulkConversationsMerged(
   }
 
   const parts: string[] = [];
+  const leftOut: LeftOut = { unfinished: 0 };
   const header = csvHeader(format);
   const read = readAhead(threadIds);
 
   for (const id of threadIds) {
-    const content = await buildThreadContent(id, format, await read(id));
+    const content = await buildThreadContent(id, format, await read(id), leftOut);
     if (content) parts.push(content);
   }
 
-  if (parts.length === 0) { toast.info("No exportable content."); return; }
+  if (parts.length === 0) { notifyNothingToExport(leftOut); return; }
 
   const body = header
     ? csvDocument([header, ...parts])
@@ -1108,6 +1157,7 @@ export async function exportBulkConversationsMerged(
     `${basename}.${exportExt(format)}`,
     exportMime(format),
   );
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 /** Thread titles, with compare halves named by model so the two can be told apart. */
@@ -1186,6 +1236,7 @@ export async function exportBulkConversationsSeparate(
   const ext = exportExt(format);
   const header = csvHeader(format);
   const files: Record<string, Uint8Array> = {};
+  const leftOut: LeftOut = { unfinished: 0 };
   const paths = await zipPathsByChat(threadIds, ext, known);
   const read = readAhead(threadIds);
 
@@ -1202,16 +1253,17 @@ export async function exportBulkConversationsSeparate(
           : await pdfBytes(conversation.title, body, conversation.model);
       continue;
     }
-    const content = await buildThreadContent(id, format, stored);
+    const content = await buildThreadContent(id, format, stored, leftOut);
     if (!content) continue;
     const body = header ? csvDocument([header, content]) : ndjsonBody([content]);
     files[path] = strToU8(body);
   }
 
-  if (Object.keys(files).length === 0) { toast.info("No exportable content."); return; }
+  if (Object.keys(files).length === 0) { notifyNothingToExport(leftOut); return; }
 
   const zipped = await zipFiles(files);
   await downloadBlob(zipped, `${basename}.zip`, "application/zip");
+  notifyUnfinishedLeftOut(leftOut);
 }
 
 const SCOPE_BASENAMES = {
@@ -1253,11 +1305,15 @@ export async function bulkExportConversationsByScope(
   }
 }
 
-// One JSONL line per conversation, string-only content in system/user/assistant turns: the training tab detects this as ChatML natively and it works with train-on-completions masking. Reasoning, tool calls and images are dropped for clean SFT targets.
+// One JSONL line per conversation, string-only content: the training tab detects this as ChatML natively and it works with train-on-completions masking. Images are dropped.
 
 export type FineTuneMessage = {
-  role: "system" | "user" | "assistant";
-  content: string;
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null;
+  reasoning_content?: string;
+  tool_calls?: OAIToolCall[];
+  tool_call_id?: string;
+  name?: string;
 };
 
 const FINE_TUNE_ROLES = new Set(["system", "user", "assistant"]);
@@ -1300,8 +1356,12 @@ function mergeSameRoleTurns(turns: FineTuneMessage[]): FineTuneMessage[] {
   const merged: FineTuneMessage[] = [];
   for (const turn of turns) {
     const last = merged[merged.length - 1];
-    if (last && last.role === turn.role) {
-      last.content += `\n\n${turn.content}`;
+    // Tool calls and their results stay separate messages.
+    if (last && last.role === turn.role && turn.role !== "tool" && !last.tool_calls) {
+      last.content = [last.content, turn.content].filter(Boolean).join("\n\n");
+      const reasoning = [last.reasoning_content, turn.reasoning_content].filter(Boolean);
+      if (reasoning.length > 0) last.reasoning_content = reasoning.join("\n\n");
+      if (turn.tool_calls) last.tool_calls = turn.tool_calls;
     } else {
       merged.push({ ...turn });
     }
@@ -1309,9 +1369,56 @@ function mergeSameRoleTurns(turns: FineTuneMessage[]): FineTuneMessage[] {
   return merged;
 }
 
+const AGENT_STEPS = new Set(["reasoning", "thinking", "tool-call"]);
+
+const hasAgentSteps = (content: unknown): content is { type: string }[] =>
+  Array.isArray(content) && content.some((b) => AGENT_STEPS.has(b?.type));
+
+/** An assistant message as its reply, reasoning, tool calls and their results. */
+function assistantAgentTurns(msg: {
+  role: unknown;
+  content: { type: string }[];
+  attachments?: unknown;
+}): FineTuneMessage[] {
+  const messages = messageToOpenAI(
+    { ...msg, content: msg.content.filter(Boolean).map(trainingToolPart) },
+    { reasoningField: true },
+  );
+  return messages.flatMap((m, index): FineTuneMessage[] => {
+    if (m.role === "tool") return [m];
+    if (m.role !== "assistant") return [];
+    const content = withoutSourceMarks(m.content ?? "").trim();
+    // A call that never got a result cannot be trained on. Ids can repeat across
+    // rounds, so only the results that follow this turn answer its calls.
+    const results: Array<string | undefined> = [];
+    for (const next of messages.slice(index + 1)) {
+      if (next.role !== "tool") break;
+      results.push(next.tool_call_id);
+    }
+    const calls = (m.tool_calls ?? []).filter((call) => {
+      const at = results.indexOf(call.id);
+      if (at >= 0) results.splice(at, 1);
+      return at >= 0;
+    });
+    if (!content && calls.length === 0) return [];
+    return [
+      {
+        role: "assistant",
+        // DeepSeek templates skip the calls of a turn whose content is a string.
+        content: content || null,
+        ...(m.reasoning_content
+          ? { reasoning_content: withoutSourceMarks(m.reasoning_content) }
+          : {}),
+        ...(calls.length > 0 ? { tool_calls: calls } : {}),
+      },
+    ];
+  });
+}
+
 /** Merges same-role turns and drops leading assistant and trailing non-assistant turns. */
 function messagesToFineTuneTurns(
   messages: Array<{ role: unknown; content: unknown; attachments?: unknown }>,
+  keepAgentSteps: boolean,
 ): { turns: FineTuneMessage[] | null; mediaOnlyExchanges: number } {
   const raw: FineTuneMessage[] = [];
   let dropExchange = false;
@@ -1333,7 +1440,12 @@ function messagesToFineTuneTurns(
       dropExchange = true;
       mediaOnlyExchanges += 1;
     }
-    if ((dropExchange && role !== "system") || !content) continue;
+    if (dropExchange && role !== "system") continue;
+    if (keepAgentSteps && role === "assistant" && hasAgentSteps(msg.content)) {
+      raw.push(...assistantAgentTurns({ ...msg, content: msg.content }));
+      continue;
+    }
+    if (!content) continue;
     raw.push({ role, content });
   }
   const firstUser = raw.findIndex((t) => t.role === "user");
@@ -1341,8 +1453,16 @@ function messagesToFineTuneTurns(
   const turns = mergeSameRoleTurns(
     raw.filter((t, i) => i >= firstUser || t.role === "system"),
   );
-  while (turns.length > 0 && turns[turns.length - 1].role !== "assistant") {
-    turns.pop();
+  // A conversation must end on a reply, not on a tool call or its result.
+  while (
+    turns.length > 0 &&
+    (turns[turns.length - 1].role !== "assistant" || turns[turns.length - 1].tool_calls)
+  ) {
+    const { tool_calls, reasoning_content, content } = turns.pop()!;
+    // Keep what the reply said before a call it never followed up on.
+    if (tool_calls && content) {
+      turns.push({ role: "assistant", content, ...(reasoning_content ? { reasoning_content } : {}) });
+    }
   }
   const hasUser = turns.some((t) => t.role === "user");
   const hasAssistant = turns.some((t) => t.role === "assistant");
@@ -1354,11 +1474,12 @@ export type FineTuneExportResult = {
   conversations: number;
   skipped: number;
   mediaOnlyExchanges: number;
+  unfinished: number;
 };
 
 export type FineTuneFormat = "openai" | "sharegpt" | "alpaca";
 
-const SHAREGPT_FROM: Record<FineTuneMessage["role"], string> = {
+const SHAREGPT_FROM: Record<Exclude<FineTuneMessage["role"], "tool">, string> = {
   system: "system",
   user: "human",
   assistant: "gpt",
@@ -1373,8 +1494,8 @@ function turnsToFineTuneLines(
     return [
       JSON.stringify({
         conversations: turns.map((t) => ({
-          from: SHAREGPT_FROM[t.role],
-          value: t.content,
+          from: SHAREGPT_FROM[t.role as keyof typeof SHAREGPT_FROM],
+          value: t.content ?? "",
         })),
       }),
     ];
@@ -1385,12 +1506,13 @@ function turnsToFineTuneLines(
     let system = "";
     let pendingUser: string | null = null;
     for (const t of turns) {
+      const text = t.content ?? "";
       if (t.role === "system") {
-        system = system ? `${system}\n\n${t.content}` : t.content;
+        system = system ? `${system}\n\n${text}` : text;
         continue;
       }
       if (t.role === "user") {
-        pendingUser = t.content;
+        pendingUser = text;
         continue;
       }
       if (pendingUser === null) continue;
@@ -1401,10 +1523,10 @@ function turnsToFineTuneLines(
         JSON.stringify({
           instruction: pendingUser,
           input: inputParts.join("\n\n"),
-          output: t.content,
+          output: text,
         }),
       );
-      context.push(`User: ${pendingUser}`, `Assistant: ${t.content}`);
+      context.push(`User: ${pendingUser}`, `Assistant: ${text}`);
       pendingUser = null;
     }
     return lines;
@@ -1421,6 +1543,7 @@ export async function buildFineTuneJsonl(
   let conversations = 0;
   let skipped = 0;
   let mediaOnlyExchanges = 0;
+  let unfinished = 0;
   const read = readAhead(ids);
   for (const id of ids) {
     const { raw, instructions, liveBranch } = await read(id);
@@ -1439,10 +1562,13 @@ export async function buildFineTuneJsonl(
           headId: branchHeadId(id, liveBranch, raw),
         }) as typeof raw)
       : raw;
-    const { turns, mediaOnlyExchanges: mediaOnly } = messagesToFineTuneTurns([
-      ...instructions,
-      ...ordered,
-    ]);
+    const finished = withoutUnfinishedAnswers(ordered);
+    unfinished += finished.unfinished;
+    // ShareGPT and Alpaca have no shape for tool calls, so they stay text only.
+    const { turns, mediaOnlyExchanges: mediaOnly } = messagesToFineTuneTurns(
+      [...instructions, ...finished.messages],
+      format === "openai",
+    );
     const converted = turns ? turnsToFineTuneLines(turns, format) : [];
     mediaOnlyExchanges += mediaOnly;
     if (converted.length === 0) {
@@ -1452,17 +1578,25 @@ export async function buildFineTuneJsonl(
     conversations += 1;
     lines.push(...converted);
   }
-  return { lines, conversations, skipped, mediaOnlyExchanges };
+  return { lines, conversations, skipped, mediaOnlyExchanges, unfinished };
+}
+
+export function notifyNoFineTuneChats({ unfinished }: LeftOut): void {
+  toast.info(
+    unfinished > 0
+      ? `No chats with a finished exchange to export (${unfinishedAnswersNote(unfinished)}).`
+      : "No chats with a user and assistant exchange to export.",
+  );
 }
 
 /** Download the fine-tuning JSONL; returns the conversation count. */
 export async function exportFineTuneJsonl(
   format: FineTuneFormat = "openai",
 ): Promise<number> {
-  const { lines, conversations, skipped, mediaOnlyExchanges } =
+  const { lines, conversations, skipped, mediaOnlyExchanges, unfinished } =
     await buildFineTuneJsonl(format);
   if (conversations === 0) {
-    toast.info("No chats with a user and assistant exchange to export.");
+    notifyNoFineTuneChats({ unfinished });
     return 0;
   }
   const suffix = format === "openai" ? "" : `-${format}`;
@@ -1480,6 +1614,7 @@ export async function exportFineTuneJsonl(
       `${mediaOnlyExchanges} media-only exchange${mediaOnlyExchanges === 1 ? "" : "s"} left out`,
     );
   }
+  if (unfinished > 0) notes.push(unfinishedAnswersNote(unfinished));
   if (notes.length > 0) {
     toast.success(
       `Exported ${conversations} conversation${conversations === 1 ? "" : "s"} (${notes.join(", ")}).`,
